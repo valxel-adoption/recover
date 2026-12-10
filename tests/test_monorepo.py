@@ -398,3 +398,46 @@ def test_frontend_config_values():
         "svc/src/main/resources/application.properties", b"server.servlet.context-path=/claims\nserver.port=8080\n"
     )
     assert [(v.key, v.value) for v in props.config_values] == [("context-path", "/claims")]
+
+
+class _Together:
+    """A client whose first call in each job waits until both jobs have started mapping: by then
+    each has read the repo's snapshot, and neither has written one."""
+
+    model = "fake"
+
+    def __init__(self):
+        import threading
+
+        self.stub = StubClient()
+        self.barrier = threading.Barrier(2, timeout=10)
+        self.waited: set[str] = set()
+        self.lock = threading.Lock()
+
+    def extract(self, req):
+        if req.unit.unit_id.split("#", 1)[0].startswith(("services/orders", "services/billing")):
+            key = req.unit.unit_id.split("/", 2)[1]
+            with self.lock:
+                first = key not in self.waited
+                self.waited.add(key)
+            if first:
+                self.barrier.wait()
+        return self.stub.extract(req)
+
+
+def test_scoped_runs_of_one_repo_at_once_keep_each_others_work(shop):
+    import threading
+
+    store = InMemoryStore()
+    client = _Together()
+    runner = Runner(store, client)
+    jobs = [new_job([RepoScope(repo=str(shop), paths=[p])]) for p in ("services/orders", "services/billing")]
+    threads = [threading.Thread(target=runner.run, args=(j,)) for j in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert all(j.error is None for j in jobs), [j.error for j in jobs]
+    snap = store.get_snapshot("shop")
+    assert sorted(s.component for s in snap.summaries) == ["billing", "orders"]
+    assert set(snap.component_trees) == {"billing", "orders"}

@@ -96,6 +96,12 @@ class Runner:
         self.workdir = workdir
         self._calls = threading.BoundedSemaphore(max(1, max_in_flight))
         self._estate = threading.Lock()
+        self._repos: dict[str, threading.Lock] = {}  # one per repo: its snapshot is read, merged and written under it
+        self._repos_guard = threading.Lock()
+
+    def _repo_lock(self, name: str) -> threading.Lock:
+        with self._repos_guard:
+            return self._repos.setdefault(name, threading.Lock())
 
     def _update(self, job: Job, lock: threading.Lock, stage: JobStage | None = None, repo: str | None = None) -> None:
         with lock:
@@ -242,37 +248,46 @@ class Runner:
         commits = {s.component: commit for s in summaries}
         roots = {c.name: c.root for c in inv.components}
         fingerprints = {s.component: trees[roots[s.component]] for s in summaries if roots.get(s.component) in trees}
-        if in_scope is not None and known is not None:
-            # A run over part of the repo: the rest keeps what earlier runs found, if it still exists.
-            still = set(roots) - in_scope
-            kept = [k for k in known.summaries if k.component in still]
-            summaries = sorted(summaries + kept, key=lambda x: x.component)
-            commits |= {k.component: known.component_commits.get(k.component, known.commit) for k in kept}
-            fingerprints |= {
-                k.component: known.component_trees[k.component] for k in kept if k.component in known.component_trees
-            }
-        self.store.put_snapshot(
-            RepoSnapshot(
-                repo=name,
-                source=source,
-                commit=commit,
-                job_id=job.job_id,
-                data_class=job.data_class,
-                units=len(units),
-                needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
-                owners=inv.owners,
-                components_discovered=sorted(roots),
-                component_commits=commits,
-                component_trees=fingerprints,
-                test_files=_test_files(entries, inv),
-                declared=DeclaredContracts(
-                    routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
-                    grpc=sorted({g.service for g in contracts.grpc_services}),
-                    soap=sorted(declared_soap),
-                ),
-                summaries=summaries,
+        # Read, merge and write the snapshot under the repo's lock, merging into the snapshot as it
+        # stands now: another run of this repo (a different path scope) may have written since this
+        # one started, and its components must survive this write.
+        with self._repo_lock(name):
+            current = self.store.get_snapshot(name)
+            if current is not None and current.source != source:
+                raise ValueError(f"the estate now has a repo named {name} from {current.source}; not overwriting it")
+            if in_scope is not None and current is not None:
+                # A run over part of the repo: the rest keeps what other runs found, if it still exists.
+                still = set(roots) - in_scope
+                kept = [k for k in current.summaries if k.component in still]
+                summaries = sorted(summaries + kept, key=lambda x: x.component)
+                commits |= {k.component: current.component_commits.get(k.component, current.commit) for k in kept}
+                fingerprints |= {
+                    k.component: current.component_trees[k.component]
+                    for k in kept
+                    if k.component in current.component_trees
+                }
+            self.store.put_snapshot(
+                RepoSnapshot(
+                    repo=name,
+                    source=source,
+                    commit=commit,
+                    job_id=job.job_id,
+                    data_class=job.data_class,
+                    units=len(units),
+                    needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
+                    owners=inv.owners,
+                    components_discovered=sorted(roots),
+                    component_commits=commits,
+                    component_trees=fingerprints,
+                    test_files=_test_files(entries, inv),
+                    declared=DeclaredContracts(
+                        routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
+                        grpc=sorted({g.service for g in contracts.grpc_services}),
+                        soap=sorted(declared_soap),
+                    ),
+                    summaries=summaries,
+                )
             )
-        )
         self._update(job, lock, JobStage.DONE, repo=name)
 
     def _map_unit(
