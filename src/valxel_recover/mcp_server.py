@@ -15,7 +15,11 @@ def build_server(store: Store) -> Any:
     from mcp.server.mcpserver import MCPServer  # optional dependency: pip install valxel-recover[service]
     from mcp.types import ToolAnnotations
 
-    mcp = MCPServer("valxel-recover", instructions="Read-only questions about a recovered estate.")
+    mcp = MCPServer(
+        "valxel-recover",
+        instructions="Read-only questions about a recovered estate. Answers come from one graph across every "
+        "recovered repo; estate_coverage says which repos are in it and which calls it cannot place yet.",
+    )
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
     def answer(fn: Any, *args: Any) -> str:
@@ -41,6 +45,13 @@ def build_server(store: Store) -> Any:
         """Who is affected if a component or the contract it provides changes: consumers by level,
         up to `depth`, and components sharing its tables."""
         return answer(queries.impact_of_change, target, max(1, min(depth, 5)))
+
+    @mcp.tool(annotations=read_only)
+    def estate_coverage() -> str:
+        """Which repos the estate graph covers, at which commits, and the calls it cannot place yet:
+        internal ones (a repo not recovered yet, or code Recover cannot read) and third-party hosts.
+        Check it before trusting that a capability or a consumer does not exist."""
+        return answer(queries.coverage)
 
     @mcp.tool(annotations=read_only)
     def repo_status(repo: str) -> str:

@@ -1,6 +1,9 @@
 """The jobs API the Valxel SDLC tool calls. Jobs run in the background; the tool waits on them the
 way it waits on CI and deploys, by polling `GET /v1/jobs/{id}` until the stage is done or failed.
 
+There is one graph per estate. Each job replaces the snapshots of the repos it recovers and rebuilds
+the estate graph from every repo's latest snapshot, so batches of repos build up one graph.
+
 Every route but /healthz needs `Authorization: Bearer <VALXEL_RECOVER_API_KEY>`. Local repositories
 must sit under VALXEL_RECOVER_REPO_ROOT; anything else must be an https URL, cloned shallow."""
 
@@ -10,7 +13,7 @@ import hmac
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -22,9 +25,12 @@ from .store import Store
 
 
 class JobRequest(BaseModel):
-    scope: list[RepoScope] = Field(min_length=1, max_length=50)
+    scope: list[RepoScope] = Field(min_length=1, max_length=200)
     data_class: str = "general"
     runtime: list[RuntimeFact] = []
+
+
+RuntimeFacts = Annotated[list[RuntimeFact], Field(max_length=10_000)]
 
 
 def _check_repo(scope: RepoScope, root: Path | None) -> None:
@@ -89,26 +95,37 @@ def create_app(store: Store, runner: Runner, *, api_key: str | None = None, repo
     def extracts(job_id: str, status: ExtractStatus | None = None) -> list[dict[str, Any]]:
         return [r.model_dump(mode="json") for r in store.extracts_for(job_id) if status is None or r.status == status]
 
-    @app.get("/v1/jobs/{job_id}/graph", dependencies=[Depends(auth)])
-    def graph(job_id: str) -> dict[str, Any]:
-        _, g = found(queries.latest_graph, store, job_id)
-        return g.model_dump(mode="json")
+    @app.get("/v1/estate/graph", dependencies=[Depends(auth)])
+    def estate_graph() -> dict[str, Any]:
+        return found(queries.estate_graph, store).model_dump(mode="json")
+
+    @app.get("/v1/estate/coverage", dependencies=[Depends(auth)])
+    def estate_coverage() -> dict[str, Any]:
+        return found(queries.coverage, store)
+
+    @app.post("/v1/estate/runtime", dependencies=[Depends(auth)])
+    def add_runtime(facts: RuntimeFacts) -> dict[str, Any]:
+        graph = runner.rejoin(facts)
+        return {"facts": len(facts), "edges": len(graph.edges)}
+
+    @app.delete("/v1/estate/repos/{repo:path}", status_code=204, dependencies=[Depends(auth)])
+    def forget_repo(repo: str) -> None:
+        if not runner.forget(repo):
+            raise HTTPException(404, f"{repo} is not in the estate")
 
     @app.get("/v1/query/capabilities", dependencies=[Depends(auth)])
-    def capabilities(q: str = Query(min_length=1, max_length=200), job_id: str | None = None) -> list[dict[str, Any]]:
-        return found(queries.find_capability, store, q, job_id)
+    def capabilities(q: str = Query(min_length=1, max_length=200)) -> list[dict[str, Any]]:
+        return found(queries.find_capability, store, q)
 
     @app.get("/v1/query/consumers", dependencies=[Depends(auth)])
-    def consumers(of: str = Query(min_length=1, max_length=300), job_id: str | None = None) -> dict[str, Any]:
-        return found(queries.consumers_of, store, of, job_id)
+    def consumers(of: str = Query(min_length=1, max_length=300)) -> dict[str, Any]:
+        return found(queries.consumers_of, store, of)
 
     @app.get("/v1/query/impact", dependencies=[Depends(auth)])
-    def impact(
-        of: str = Query(min_length=1, max_length=300), depth: int = Query(2, ge=1, le=5), job_id: str | None = None
-    ) -> dict[str, Any]:
-        return found(queries.impact_of_change, store, of, depth, job_id)
+    def impact(of: str = Query(min_length=1, max_length=300), depth: int = Query(2, ge=1, le=5)) -> dict[str, Any]:
+        return found(queries.impact_of_change, store, of, depth)
 
-    @app.get("/v1/query/repos/{repo}/status", dependencies=[Depends(auth)])
+    @app.get("/v1/query/repos/{repo:path}/status", dependencies=[Depends(auth)])
     def repo_status(repo: str) -> dict[str, Any]:
         return queries.repo_status(store, repo)
 

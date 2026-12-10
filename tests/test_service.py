@@ -41,6 +41,7 @@ def test_queries(recovered):
 
     status = queries.repo_status(recovered, "orders")
     assert status["recovered"] and status["units"] == 1 and status["needs_review"] == 0
+    assert status["components"] == ["orders"]
     assert queries.repo_status(recovered, "unknown") == {"repo": "unknown", "recovered": False}
     with pytest.raises(queries.NotFound):
         queries.consumers_of(recovered, "NoSuchService")
@@ -68,13 +69,44 @@ def test_api_runs_jobs_and_answers_queries(estate, tmp_path):
         time.sleep(0.05)
     assert job["stage"] == "done", job
 
-    graph = client.get(f"/v1/jobs/{job_id}/graph", headers=AUTH).json()
-    assert len(graph["edges"]) == 4
+    graph = client.get("/v1/estate/graph", headers=AUTH).json()
+    assert len(graph["edges"]) == 4 and graph["built_at"]
+    cov = client.get("/v1/estate/coverage", headers=AUTH).json()
+    assert [r["repo"] for r in cov["repos"]] == ["orders", "platform"] and cov["unresolved_internal"] == []
     assert client.get(f"/v1/jobs/{job_id}/extracts?status=needs_review", headers=AUTH).json() == []
     assert len(client.get(f"/v1/jobs/{job_id}/inventory", headers=AUTH).json()) == 2
     assert client.get("/v1/query/consumers", params={"of": "orders"}, headers=AUTH).status_code == 200
     assert client.get("/v1/query/consumers", params={"of": "nothing"}, headers=AUTH).status_code == 404
     assert client.get("/v1/query/repos/platform/status", headers=AUTH).json()["recovered"] is True
+
+    fact = {
+        "source": "platform/gateway",
+        "target": "orders/orders",
+        "kind": "grpc",
+        "detail": "PricingService",
+        "window": "1d",
+    }
+    assert client.post("/v1/estate/runtime", json=[fact], headers=AUTH).json() == {"facts": 1, "edges": 4}
+    graph = client.get("/v1/estate/graph", headers=AUTH).json()
+    assert {e["runtime"] for e in graph["edges"] if e["kind"] == "grpc"} == {"confirmed"}
+
+    assert client.delete("/v1/estate/repos/orders", headers=AUTH).status_code == 204
+    assert client.delete("/v1/estate/repos/orders", headers=AUTH).status_code == 404
+    assert client.get("/v1/estate/graph", headers=AUTH).json()["edges"] == []
+    assert client.get("/v1/query/repos/orders/status", headers=AUTH).json()["recovered"] is False
+
+
+def test_estate_routes_before_anything_is_recovered(tmp_path):
+    from valxel_recover.api import create_app
+
+    store = InMemoryStore()
+    client = TestClient(create_app(store, Runner(store, StubClient()), api_key=KEY, repo_root=tmp_path))
+    assert client.get("/v1/estate/graph", headers=AUTH).status_code == 404
+    assert client.get("/v1/estate/coverage", headers=AUTH).status_code == 404
+    assert client.get("/v1/query/repos/acme/orders/status", headers=AUTH).json() == {
+        "repo": "acme/orders",
+        "recovered": False,
+    }
 
 
 def test_api_refuses_repos_outside_the_root(estate, tmp_path):
@@ -98,8 +130,10 @@ def test_api_without_a_key_refuses_everything(tmp_path, monkeypatch):
 def test_mcp_tools_are_read_only_and_answer(recovered):
     server = build_server(recovered)
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert set(tools) == {"find_capability", "consumers_of", "impact_of_change", "repo_status"}
+    assert set(tools) == {"find_capability", "consumers_of", "impact_of_change", "estate_coverage", "repo_status"}
     assert all(t.annotations and t.annotations.read_only_hint for t in tools.values())
     result = asyncio.run(server.call_tool("consumers_of", {"target": "orders.created"}))
     payload = json.loads(result.content[0].text)
     assert payload["providers"] == ["orders/orders"]
+    result = asyncio.run(server.call_tool("estate_coverage", {}))
+    assert [r["repo"] for r in json.loads(result.content[0].text)["repos"]] == ["orders", "platform"]

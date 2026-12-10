@@ -14,7 +14,7 @@ def run(store, estate, client=None, runtime=()):
 
 
 def edges(store, job):
-    g = store.get_graph(job.job_id)
+    g = store.get_estate()
     return {(e.source, e.target, e.kind.value, e.detail) for e in g.edges}
 
 
@@ -23,13 +23,14 @@ def test_the_estate_joins_across_repos_and_languages(estate):
     job = run(store, estate)
     assert job.stage == JobStage.DONE, job.error
     assert job.counts.units == 3 and job.counts.valid == 3 and job.counts.needs_review == 0
+    assert job.repos == {"orders": JobStage.DONE, "platform": JobStage.DONE}
     assert edges(store, job) == {
         ("platform/gateway", "orders/orders", "grpc", "PricingService"),
         ("platform/gateway", "orders/orders", "http", "GET http://orders/api/orders/42"),
         ("platform/billing", "orders/orders", "http", "POST /api/orders"),
         ("orders/orders", "platform/billing", "topic", "orders.created"),
     }
-    g = store.get_graph(job.job_id)
+    g = store.get_estate()
     assert g.shared_tables == {"orders": ["orders/orders", "platform/gateway"]}
     assert g.unresolved_calls == []
     assert {i.repo for i in store.inventories(job.job_id)} == {"orders", "platform"}
@@ -113,8 +114,8 @@ def test_runtime_evidence_reconciles_edges(estate):
             source="platform/billing", target="platform/gateway", kind=EdgeKind.HTTP, detail="GET /status", window="7d"
         ),
     ]
-    job = run(store, estate, runtime=runtime)
-    by = {(e.source, e.target, e.kind): e for e in store.get_graph(job.job_id).edges}
+    run(store, estate, runtime=runtime)
+    by = {(e.source, e.target, e.kind): e for e in store.get_estate().edges}
     assert by[("platform/gateway", "orders/orders", EdgeKind.GRPC)].runtime == RuntimeStatus.CONFIRMED
     assert by[("platform/gateway", "orders/orders", EdgeKind.GRPC)].calls_per_min == 42.0
     assert by[("platform/billing", "orders/orders", EdgeKind.HTTP)].runtime == RuntimeStatus.CODE_ONLY

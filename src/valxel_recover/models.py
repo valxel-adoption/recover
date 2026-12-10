@@ -241,6 +241,22 @@ class SystemGraph(BaseModel):
     edges: list[Edge]
     shared_tables: dict[str, list[str]] = {}  # table -> components that touch it
     unresolved_calls: list[Edge] = []
+    built_at: datetime | None = None
+
+
+class RepoSnapshot(BaseModel):
+    """What the estate knows about one repo: its latest recovery. The estate graph is the join of
+    every repo's latest snapshot, so a batch recovered later links to batches recovered earlier."""
+
+    repo: str  # the repo's name in the estate: "owner/name" for https URLs, the directory name otherwise
+    source: str  # the URL or resolved path it was recovered from
+    commit: str
+    job_id: str
+    data_class: str = "general"
+    recovered_at: datetime = Field(default_factory=utcnow)
+    units: int = 0
+    needs_review: int = 0
+    summaries: list[ComponentSummary] = []
 
 
 # --- Jobs ----------------------------------------------------------------------------------------
@@ -277,6 +293,7 @@ class Job(BaseModel):
     scope: list[RepoScope]
     data_class: str = "general"
     stage: JobStage = JobStage.QUEUED
+    repos: dict[str, JobStage] = {}  # each repo's own stage; repos in a job run in parallel
     round: int = 0
     counts: JobCounts = Field(default_factory=JobCounts)
     error: str | None = None

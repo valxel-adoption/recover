@@ -22,6 +22,24 @@ like it waits on CI; its agents ask questions through the MCP tools. See
 
 A re-run skips every unit whose code hasn't changed. Units left at `needs_review` are retried.
 
+### One graph per estate
+
+A job doesn't build a graph of its own. Each repo it recovers replaces that repo's snapshot, and
+the estate graph is rebuilt from the latest snapshot of every repo recovered so far. So an estate
+can be recovered in batches (20 repos this week, 20 next week) and still end up with one graph: a
+call from batch 1 into a repo in batch 3 stays unresolved until batch 3 finishes, then resolves
+with no new model calls. `GET /v1/estate/coverage` shows which repos are in and which calls are
+still waiting. See [ADR 0002](docs/adr/0002-one-graph-per-estate.md).
+
+The repos in a job run in parallel (three at a time by default), and every model call from every
+repo and job takes a slot from one shared cap (16 by default), so the LLM gateway sees a steady load
+however the estate is batched. A repo that fails doesn't stop the others; the job ends `failed`
+and names it.
+
+Repos are named by owner and name when cloned (`acme-payments/api`), so two domains' `api` repos
+stay apart. Recovering a different repo under a name the estate already has is refused until the
+old one is forgotten.
+
 ### Languages and frameworks
 
 | Language | Found deterministically |
@@ -48,6 +66,10 @@ valxel-recover run ../microservices-demo --store .recover
 export VALXEL_LLM_GATEWAY_URL=https://llm-gateway.internal VALXEL_LLM_GATEWAY_API_KEY=...
 valxel-recover run https://github.com/acme/orders@v2.3.0 --live --store .recover
 
+# What the estate graph covers so far, and taking a retired repo out
+valxel-recover estate --store .recover
+valxel-recover estate --store .recover --forget acme/old-billing
+
 # The jobs API and the MCP tools
 export VALXEL_RECOVER_API_KEY=... VALXEL_RECOVER_REPO_ROOT=/srv/repos
 valxel-recover serve --store /var/lib/recover --live
@@ -64,10 +86,13 @@ All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
 | Route | Does |
 | --- | --- |
 | `POST /v1/jobs` | Start a job: `{"scope": [{"repo": "<path or https URL>", "commit": "HEAD"}], "data_class": "general", "runtime": [...]}`. Returns 202 with the job |
-| `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `plan`, `map`, `reduce`, `done`, `failed`) and counts: units, cached, mapped, valid, needs review, model calls, tokens |
+| `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `reduce`, `done`, `failed`), each repo's own stage (`discover`, `plan`, `map`, `reduce`, `done`, `failed`), and counts: units, cached, mapped, valid, needs review, model calls, tokens |
 | `GET /v1/jobs/{id}/inventory` | What Discover found per repo |
 | `GET /v1/jobs/{id}/extracts?status=needs_review` | Extracts, with their facts and validation errors; the adoption gate shows `needs_review` first |
-| `GET /v1/jobs/{id}/graph` | Components, edges with evidence and runtime status, shared tables, unresolved calls |
+| `GET /v1/estate/graph` | The estate graph: components, edges with evidence and runtime status, shared tables, unresolved calls |
+| `GET /v1/estate/coverage` | Repos in the graph and their commits; unresolved calls inside the estate (waiting on a repo not recovered yet, or code Recover can't read) and third-party hosts |
+| `POST /v1/estate/runtime` | Add runtime facts and rejoin; facts about components not recovered yet are kept until they are |
+| `DELETE /v1/estate/repos/{repo}` | Take a retired repo out of the estate and rejoin |
 | `GET /v1/query/capabilities?q=` | Components that already do something |
 | `GET /v1/query/consumers?of=` | Who calls a component, gRPC service, route or topic |
 | `GET /v1/query/impact?of=&depth=` | Who is affected by a change, by level, and shared tables |
@@ -78,8 +103,8 @@ cloned shallow and blob-filtered.
 
 ## MCP tools
 
-`find_capability`, `consumers_of`, `impact_of_change` and `repo_status`: the same answers as the
-query routes, all read-only. Agents use them before they design a change.
+`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage` and `repo_status`: the
+same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
 
 ## Data
 
@@ -90,7 +115,8 @@ job's data class allows. Runtime facts are edges and rates, never payloads.
 ## Not in this release
 
 - Batch submission through the LLM gateway's batch API (the requests are already batch-shaped).
-- A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files.
+- A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files, for one
+  instance. More than one instance needs Postgres and a shared job queue.
 - An LLM-written component summary and the overview document; the overview is a document phase in
   the Valxel SDLC tool, with the adoption gate.
 - The observability MCP server that supplies runtime facts (its own repo in this organization).

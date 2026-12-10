@@ -2,6 +2,8 @@
 
 valxel-recover run ../microservices-demo --store .recover      # offline, parser facts only
 valxel-recover run https://github.com/org/repo --live          # through the LLM gateway
+valxel-recover estate --store .recover                         # what the estate graph covers
+valxel-recover estate --store .recover --forget org/old-repo   # take a retired repo out
 valxel-recover serve --store /var/lib/recover                  # the jobs API
 valxel-recover mcp --store /var/lib/recover                    # MCP tools over stdio
 """
@@ -14,6 +16,7 @@ import logging
 import sys
 from pathlib import Path
 
+from . import queries
 from .extract import ExtractionClient, GatewayClient, StubClient
 from .jobs import Runner, new_job
 from .models import RepoScope, RuntimeFact
@@ -30,9 +33,15 @@ def _client(live: bool, job_labels: dict[str, str] | None = None) -> ExtractionC
 
 def _summary(store: Store, job_id: str) -> dict:
     job = store.get_job(job_id)
-    graph = store.get_graph(job_id)
+    graph = store.get_estate()
     assert job is not None
-    out: dict = {"job_id": job.job_id, "stage": job.stage.value, "error": job.error, "counts": job.counts.model_dump()}
+    out: dict = {
+        "job_id": job.job_id,
+        "stage": job.stage.value,
+        "error": job.error,
+        "repos": {k: v.value for k, v in job.repos.items()},
+        "counts": job.counts.model_dump(),
+    }
     if graph is not None:
         out["components"] = [f"{c.repo}/{c.component}" for c in graph.components]
         out["edges"] = [
@@ -56,7 +65,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--live", action="store_true", help="map through the LLM gateway instead of parser facts alone")
     run.add_argument("--data-class", default="general")
     run.add_argument("--runtime", help="JSON file of runtime facts (edges seen at runtime) to reconcile against")
-    run.add_argument("--workers", type=int, default=4)
+    run.add_argument("--workers", type=int, default=4, help="units mapped at once within a repo")
+    run.add_argument("--repo-workers", type=int, default=3, help="repos recovered at once")
+    run.add_argument("--max-in-flight", type=int, default=16, help="model calls in flight at once, across repos")
+
+    est = sub.add_parser("estate", help="print what the estate graph covers")
+    est.add_argument("--store", required=True)
+    est.add_argument("--forget", metavar="REPO", help="take a retired repo out of the estate graph")
 
     serve = sub.add_parser("serve", help="serve the jobs API")
     serve.add_argument("--store", required=True)
@@ -80,10 +95,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.runtime:
             runtime = [RuntimeFact.model_validate(x) for x in json.loads(Path(args.runtime).read_text())]
         job = new_job(scope, args.data_class)
-        Runner(store, _client(args.live, {"job": job.job_id}), workers=args.workers).run(job, runtime)
+        runner = Runner(
+            store,
+            _client(args.live, {"job": job.job_id}),
+            workers=args.workers,
+            repo_workers=args.repo_workers,
+            max_in_flight=args.max_in_flight,
+        )
+        runner.run(job, runtime)
         json.dump(_summary(store, job.job_id), sys.stdout, indent=1)
         print()
         return 0 if job.error is None else 1
+
+    if args.command == "estate":
+        store = _store(args.store)
+        if args.forget and not Runner(store, StubClient()).forget(args.forget):
+            print(f"{args.forget} is not in the estate", file=sys.stderr)
+            return 1
+        try:
+            json.dump(queries.coverage(store), sys.stdout, indent=1)
+        except queries.NotFound as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print()
+        return 0
 
     if args.command == "serve":
         import uvicorn
