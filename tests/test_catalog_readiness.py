@@ -185,3 +185,19 @@ def test_cli_drafts_catalogs_and_checks_readiness(estate, tmp_path, capsys):
     assert code == 3 and by_status(report)["catalogued"] == "pass"
     assert cli.main(["ready", "orders", "--store", str(store), "--component", "ledger"]) == 1
     assert "has no component ledger" in capsys.readouterr().err
+
+
+def test_an_unused_method_on_a_used_path_is_not_flagged(estate):
+    write(
+        estate["orders"],
+        {
+            "orders/src/main/java/com/acme/orders/Admin.java": '@RestController class Admin { @PutMapping("/api/orders/{id}") O u(){return null;} }\n'
+        },
+    )
+    store, _ = recovered(estate)
+    items = next(c for c in readiness(store, "orders")["checks"] if c["check"] == "safety_net")["items"]
+    assert any("GET /api/orders/{param} is used" in i for i in items)
+    assert not any("PUT /api/orders/{param}" in i for i in items)
+    entry = catalog.draft(store, overrides=DOMAINS)["catalogs"]["orders"]["components"][0]
+    put = next(i for i in entry["provides"] if i["name"] == "PUT /api/orders/{param}")
+    assert put["visibility"] == "no_known_consumer"

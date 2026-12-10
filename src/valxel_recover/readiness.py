@@ -17,13 +17,13 @@ feature's first task: raising the touched code in place, never a waiver."""
 from __future__ import annotations
 
 import subprocess
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .catalog import _call_path, _ident
-from .models import EdgeKind, RuntimeStatus
+from .catalog import _provides
+from .models import RuntimeStatus
 from .queries import NotFound, estate_graph, external_host
-from .reduce import _route_matches
 from .store import Store
 
 PASS, WARN, FAIL, NEEDS_INPUT = "pass", "warn", "fail", "needs_input"
@@ -196,24 +196,20 @@ def _runtime(touched: set[str], graph) -> dict:
 
 def _safety_net(snap, summaries, graph) -> dict:
     problems, notes = [], []
+    anyone = defaultdict(str)  # domains don't matter here, only who consumes what
     for s in summaries:
         n = snap.test_files.get(s.component, 0)
         if n == 0:
             problems.append(f"{s.component}: no test files")
-        me = _ident(s)
-        incoming = [e for e in graph.edges if e.target == me and e.source != me]
-        for r in s.provides_routes:
-            used = any(e.kind == EdgeKind.HTTP and _route_matches(r.path, _call_path(e.detail)[1]) for e in incoming)
-            declared = any(_route_matches(d.split(" ", 1)[1], r.path) for d in snap.declared.routes)
-            if used and not declared:
-                problems.append(f"{s.component}: {r.method} {r.path} is used by others but has no OpenAPI contract")
-        for g in s.provides_grpc:
-            used = any(e.kind == EdgeKind.GRPC and e.detail == g.service for e in incoming)
-            if used and g.service not in snap.declared.grpc:
-                problems.append(f"{s.component}: gRPC {g.service} is used but has no .proto in the repo")
-        for t in s.produces:
-            if any(e.source == me and e.kind == EdgeKind.TOPIC and e.detail == t.name for e in graph.edges):
-                notes.append(f"{s.component}: topic {t.name} is consumed; topic contracts aren't checked yet")
+        # The same reading of interfaces and consumers as the catalog, so the two never disagree.
+        for i in _provides(s, snap, graph, anyone):
+            if not i["consumers"]:
+                continue
+            if i["kind"] == "topic":
+                notes.append(f"{s.component}: topic {i['name']} is consumed; topic contracts aren't checked yet")
+            elif not i["declared"]:
+                contract = "OpenAPI contract" if i["kind"] == "http" else ".proto in the repo"
+                problems.append(f"{s.component}: {i['name']} is used by others but has no {contract}")
         if n:
             notes.append(f"{s.component}: {n} test files; whether they pin the code being changed is checked at G4")
     if problems:
