@@ -37,6 +37,7 @@ class DraftRequest(BaseModel):
     prefix: str = ""  # enterprise prefix stripped from organization names ("acme-")
     overrides: dict[str, str] = {}  # repo -> domain, for repos outside the one-organization-per-domain layout
     existing: dict[str, dict[str, Any]] = {}  # domain -> its current catalog.yaml, so owners' work is kept
+    owners_as_domains: bool = False  # a component's domain is the team CODEOWNERS gives its directory
 
 
 class ReadinessRequest(BaseModel):
@@ -129,7 +130,14 @@ def create_app(store: Store, runner: Runner, *, api_key: str | None = None, repo
 
     @app.post("/v1/estate/catalog/draft", dependencies=[Depends(auth)])
     def draft_catalog(req: DraftRequest) -> dict[str, Any]:
-        return found(catalog.draft, store, prefix=req.prefix, overrides=req.overrides, existing=req.existing)
+        return found(
+            catalog.draft,
+            store,
+            prefix=req.prefix,
+            overrides=req.overrides,
+            existing=req.existing,
+            owners_as_domains=req.owners_as_domains,
+        )
 
     @app.post("/v1/readiness", dependencies=[Depends(auth)])
     def check_readiness(req: ReadinessRequest) -> dict[str, Any]:

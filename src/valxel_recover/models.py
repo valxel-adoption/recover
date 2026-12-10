@@ -106,6 +106,39 @@ class ConfigEndpoint(BaseModel):
         return f"{self.scheme or 'http'}://{self.host}{port}{self.path or ''}"
 
 
+class ConfigValue(BaseModel):
+    """A base URL or path a config file gives a key, when it names no host: "/api", a context path.
+    Absolute URLs are ConfigEndpoints."""
+
+    key: str
+    value: str
+    evidence: Evidence
+
+
+class Rewrite(BaseModel):
+    """A proxy rule: requests under `prefix` go to `host` (when it names one), with the prefix
+    stripped, replaced, or `strip` leading segments removed. From dev-server proxies, nginx, and
+    Spring Cloud Gateway routes."""
+
+    prefix: str
+    host: str | None = None
+    replacement: str | None = None  # what the prefix becomes; None keeps it
+    strip: int = 0  # leading path segments removed (StripPrefix)
+    evidence: Evidence
+
+    def apply(self, path: str) -> str | None:
+        base = self.prefix.rstrip("*").rstrip("/") or "/"
+        if not (path == base or path.startswith(base.rstrip("/") + "/") or base == "/"):
+            return None
+        if self.strip:
+            parts = [p for p in path.split("/") if p]
+            return "/" + "/".join(parts[self.strip :])
+        if self.replacement is not None:
+            rest = path[len(base.rstrip("/")) :] if base != "/" else path
+            return ("/" + self.replacement.strip("/") + "/" + rest.lstrip("/")).replace("//", "/").rstrip("/") or "/"
+        return path
+
+
 class Exposure(BaseModel):
     """How a component is reached from outside: an ingress or route, an EAR context root, or
     traffic seen entering it at runtime."""
@@ -143,6 +176,8 @@ class UnitFacts(BaseModel):
     sdk_uses: list[SdkUse] = []
     config_endpoints: list[ConfigEndpoint] = []
     exposures: list[Exposure] = []
+    config_values: list[ConfigValue] = []
+    rewrites: list[Rewrite] = []
 
     def extend(self, other: UnitFacts) -> None:
         for name in UnitFacts.model_fields:
@@ -186,13 +221,26 @@ class RepoInventory(BaseModel):
     components: list[Component] = []
 
 
+class ArtifactRef(BaseModel):
+    """A dependency on another module by its published name: "com.acme:policy-common" (Maven),
+    "@acme/ui" (npm), "github.com/acme/lib" (Go), "acme-core" (Python), "repo::lib:core" (Gradle)."""
+
+    artifact: str
+    evidence: Evidence
+
+
 class Component(BaseModel):
-    """Something that deploys on its own: a Dockerfile, a chart or a build target."""
+    """Something that builds on its own: a Dockerfile, a chart, a build module or a Bazel binary.
+    Its role says whether it deploys (a service or a frontend) or is a library others build in."""
 
     repo: str
     name: str
     root: str  # directory the component builds from
-    kind: Literal["dockerfile", "chart", "build"]
+    kind: Literal["dockerfile", "chart", "build", "bazel"]
+    role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
+    artifacts: list[str] = []  # names other modules depend on it by
+    depends_on: list[ArtifactRef] = []  # other modules it builds against (matched to components in the join)
+    owners: list[str] = []  # CODEOWNERS rules that cover its directory
     evidence: Evidence
 
 
@@ -273,6 +321,20 @@ class ComponentSummary(BaseModel):
     sdk_uses: list[SdkUse] = []
     config_endpoints: list[ConfigEndpoint] = []
     exposures: list[Exposure] = []
+    config_values: list[ConfigValue] = []
+    rewrites: list[Rewrite] = []
+    root: str = "."
+    role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
+    artifacts: list[str] = []
+    depends_on: list[ArtifactRef] = []
+    owners: list[str] = []
+
+    def context_path(self) -> str:
+        """The prefix the component's server puts before every route (server.servlet.context-path)."""
+        for v in self.config_values:
+            if v.key == "context-path":
+                return "/" + v.value.strip("/") if v.value.strip("/") else ""
+        return ""
 
 
 class EdgeKind(StrEnum):
@@ -280,6 +342,7 @@ class EdgeKind(StrEnum):
     GRPC = "grpc"
     TOPIC = "topic"  # any message destination inside the estate: Kafka topics, JMS and MQ queues
     TABLE = "table"
+    MODULE = "module"  # builds against another module of the estate (a shared library)
     EJB = "ejb"
     SOAP = "soap"
     DATABASE = "database"
@@ -353,6 +416,9 @@ class RepoSnapshot(BaseModel):
     units: int = 0
     needs_review: int = 0
     owners: list[str] = []  # CODEOWNERS, else most frequent committers
+    components_discovered: list[str] = []  # every component in the repo, recovered or not yet
+    component_commits: dict[str, str] = {}  # component -> commit its summary was recovered at
+    component_trees: dict[str, str] = {}  # component -> git tree of its directory at that commit
     test_files: dict[str, int] = {}  # component -> test files under its root
     declared: DeclaredContracts = Field(default_factory=lambda: DeclaredContracts())
     summaries: list[ComponentSummary] = []
@@ -372,6 +438,9 @@ class DeclaredContracts(BaseModel):
 class RepoScope(BaseModel):
     repo: str  # local path or clone URL
     commit: str = "HEAD"
+    # Only recover components under these paths (globs, from the repo root: "services/payments/**").
+    # Empty means the whole repo. Components outside the scope keep what an earlier run found.
+    paths: list[str] = []
 
 
 class JobStage(StrEnum):

@@ -180,7 +180,14 @@ def test_config_files_and_secrets():
     assert is_config_file("src/main/resources/application-prod.yml")
     assert not is_config_file("src/main/resources/application-local.yml")
     assert not is_config_file("src/test/resources/application.yml")
-    assert not is_config_file("config/.env") and is_config_file("config/.env.example")
+    assert is_config_file("config/.env.example") and not is_config_file("web/.env.local")
+    # A .env is read for the keys a bundler ships to the browser, never for anything else.
+    env = config_facts(
+        "web/.env",
+        b"DB_URL=jdbc:postgresql://db.corp.example.com/app\nDB_PASSWORD=x\nVITE_API_URL=https://api.example.com/v1\n",
+    )
+    assert [e.host for e in env.config_endpoints] == ["api.example.com"]
+    assert "db.corp" not in env.model_dump_json()
     assert not is_config_file("deploy/db-secret.yaml") and not is_config_file("conf/credentials.properties")
     facts = config_facts("conf/app.properties", b"db.url=jdbc:postgresql://pg.corp/orders\ndb.password=hunter2\n")
     assert [e.host for e in facts.config_endpoints] == ["pg.corp"]

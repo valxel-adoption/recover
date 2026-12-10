@@ -70,6 +70,25 @@ WSDL addresses. Each value is reduced to scheme, host, port and database or serv
 credentials, query strings and options are never stored, and evidence quotes the key, not the
 value. Secret files, test resources and build-tool wrappers aren't read.
 
+### Monorepos
+
+A repo can hold many components: the modules of a Maven or Gradle build, npm, pnpm or yarn
+workspace packages, Nx projects, Bazel binaries, and anything with a Dockerfile or chart. Each gets
+a role (service, frontend, library or test) and owners from the CODEOWNERS rules for its directory.
+Libraries are linked to the modules that build them in (`module` edges, by Maven coordinates, Gradle
+project paths, package names, Go module paths, Python project names or Bazel labels, across the
+whole estate), so a change to a shared library shows its impact.
+
+A large repo can be recovered in batches: give a job `paths` (`services/payments/**`) and only those
+components are mapped; the rest keep what earlier runs found, and coverage lists what's left.
+Freshness is per component: readiness compares the component's directory, not the repo's commit.
+
+Frontend calls are followed to their backend: base URLs from Angular environments and public
+bundler variables (`VITE_`, `REACT_APP_`, `NEXT_PUBLIC_`, ...), the frontend's dev proxy or nginx
+rewrites, backend context paths, and Spring Cloud Gateway, Zuul, Ingress and Route prefixes.
+Gateways and proxies get edges to the services they forward to. See
+[ADR 0004](docs/adr/0004-monorepos.md).
+
 ### External systems and exposure
 
 Whatever a component reaches outside the estate becomes a node, `external:<kind>:<label>`, with
@@ -130,12 +149,16 @@ valxel-recover run ../microservices-demo --store .recover
 export VALXEL_LLM_GATEWAY_URL=https://llm-gateway.internal VALXEL_LLM_GATEWAY_API_KEY=...
 valxel-recover run https://github.com/acme/orders@v2.3.0 --live --store .recover
 
+# Part of a monorepo: only these components are mapped; the rest keep earlier results
+valxel-recover run https://github.com/acme/platform --live --store .recover --path 'services/payments/**' --path web
+
 # What the estate graph covers so far, and taking a retired repo out
 valxel-recover estate --store .recover
 valxel-recover estate --store .recover --forget acme/old-billing
 
 # Draft domain maps and catalogs; check a repo before feature work
 valxel-recover catalog --store .recover --out drafts --prefix acme- --existing governance-checkouts
+valxel-recover catalog --store .recover --out drafts --domains-from-owners   # a monorepo: domains by CODEOWNERS team
 valxel-recover ready acme-orders/api --store .recover --catalog catalog.yaml --adapter adapter.yaml
 
 # The jobs API and the MCP tools

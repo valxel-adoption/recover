@@ -13,6 +13,7 @@ recovers stay unresolved until that batch finishes, and then resolve without any
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import tempfile
 import threading
@@ -23,7 +24,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .extract import ExtractionClient, MapRequest
-from .gitutil import blobs, clone, ls_tree, resolve_commit
+from .gitutil import blobs, clone, ls_tree, resolve_commit, tree_shas
 from .inventory import inventory
 from .models import (
     DeclaredContracts,
@@ -42,7 +43,7 @@ from .models import (
 )
 from .parsers import config_facts, contract_facts, facts_for, is_config_file, is_contract_file, wsdl_services
 from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_skipped, is_test_path, plan_units
-from .reduce import attach_repo_facts, component_for_path, join, resolve_runtime, summarize
+from .reduce import attach_repo_facts, component_for, component_for_path, join, resolve_runtime, summarize
 from .store import Store
 from .validate import validate
 
@@ -81,7 +82,7 @@ class Runner:
         *,
         retries: int = DEFAULT_RETRIES,
         token_budget: int = DEFAULT_TOKEN_BUDGET,
-        workers: int = 4,
+        workers: int | None = None,  # units mapped at once in one repo; default: the shared cap
         repo_workers: int = DEFAULT_REPO_WORKERS,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
         workdir: Path | None = None,
@@ -90,7 +91,7 @@ class Runner:
         self.client = client
         self.retries = retries
         self.token_budget = token_budget
-        self.workers = workers
+        self.workers = workers or max(1, max_in_flight)
         self.repo_workers = repo_workers
         self.workdir = workdir
         self._calls = threading.BoundedSemaphore(max(1, max_in_flight))
@@ -177,9 +178,15 @@ class Runner:
         with blobs(path) as reader:
             inv = inventory(path, name, commit, entries, reader)
             self.store.save_inventory(job.job_id, inv)
+            in_scope = _scoped(inv.components, scope.paths)
+            trees = tree_shas(path, commit, [c.root for c in inv.components])
 
             self._update(job, lock, JobStage.PLAN, repo=name)
-            units = plan_units(name, entries, self.token_budget)
+            units = [
+                u
+                for u in plan_units(name, entries, self.token_budget)
+                if in_scope is None or ((c := component_for(u, inv.components)) is not None and c.name in in_scope)
+            ]
             contracts = UnitFacts()
             repo_config = UnitFacts()  # config files and deployment descriptors
             declared_soap: set[str] = set()
@@ -192,22 +199,25 @@ class Runner:
                     raw = reader.read(e.blob_sha)
                     repo_config.extend(config_facts(e.path, raw))
                     declared_soap.update(wsdl_services(e.path, raw))
-            sources = {f.path: reader.read(f.blob_sha) for u in units for f in u.files}
+            todo: list[Unit] = []
+            cached = 0
+            for u in units:
+                rec = self.store.get_extract(u.cache_key)
+                if rec is not None and rec.status == ExtractStatus.VALID:
+                    cached += 1
+                else:
+                    todo.append(u)
+            # Only the files that need mapping are read: a re-run of a large monorepo after a small
+            # change reads a handful of files, not the repo.
+            sources = {f.path: reader.read(f.blob_sha) for u in todo for f in u.files}
 
         with lock:
             job.counts.units += len(units)
+            job.counts.cached += cached
         self._update(job, lock, JobStage.MAP, repo=name)
         glossary = sorted({c.name for c in inv.components})
         repo_facts = _repo_facts(inv, contracts)
-        todo: list[Unit] = []
-        for u in units:
-            cached = self.store.get_extract(u.cache_key)
-            if cached is not None and cached.status == ExtractStatus.VALID:
-                with lock:
-                    job.counts.cached += 1
-            else:
-                todo.append(u)
-        with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(self.workers, len(todo) or 1))) as pool:
             for rec, usage in pool.map(lambda u: self._map_unit(job, u, sources, glossary, repo_facts), todo):
                 self.store.put_extract(rec)
                 with lock:
@@ -226,6 +236,21 @@ class Runner:
         records = {u.cache_key: r for u in units if (r := self.store.get_extract(u.cache_key))}
         # Contract-only services (from .proto) are not attached to a component: many components
         # carry copies of the same file. The join uses services implemented in code.
+        summaries = attach_repo_facts(
+            name, summarize(name, units, records, inv.components), repo_config, inv.components, in_scope
+        )
+        commits = {s.component: commit for s in summaries}
+        roots = {c.name: c.root for c in inv.components}
+        fingerprints = {s.component: trees[roots[s.component]] for s in summaries if roots.get(s.component) in trees}
+        if in_scope is not None and known is not None:
+            # A run over part of the repo: the rest keeps what earlier runs found, if it still exists.
+            still = set(roots) - in_scope
+            kept = [k for k in known.summaries if k.component in still]
+            summaries = sorted(summaries + kept, key=lambda x: x.component)
+            commits |= {k.component: known.component_commits.get(k.component, known.commit) for k in kept}
+            fingerprints |= {
+                k.component: known.component_trees[k.component] for k in kept if k.component in known.component_trees
+            }
         self.store.put_snapshot(
             RepoSnapshot(
                 repo=name,
@@ -236,15 +261,16 @@ class Runner:
                 units=len(units),
                 needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
                 owners=inv.owners,
+                components_discovered=sorted(roots),
+                component_commits=commits,
+                component_trees=fingerprints,
                 test_files=_test_files(entries, inv),
                 declared=DeclaredContracts(
                     routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
                     grpc=sorted({g.service for g in contracts.grpc_services}),
                     soap=sorted(declared_soap),
                 ),
-                summaries=attach_repo_facts(
-                    name, summarize(name, units, records, inv.components), repo_config, inv.components
-                ),
+                summaries=summaries,
             )
         )
         self._update(job, lock, JobStage.DONE, repo=name)
@@ -290,6 +316,23 @@ class Runner:
             data_class=job.data_class,
         )
         return record, (calls, tokens_in, tokens_out)
+
+
+def _scoped(components, paths: list[str]) -> set[str] | None:
+    """The components a path-scoped run covers: those whose directory a glob names, or that sit under
+    a directory one names ("services/payments/**", "services/payments", "apps/*")."""
+    if not paths:
+        return None
+    found = set()
+    for c in components:
+        root = "" if c.root == "." else c.root
+        for p in paths:
+            base = p.strip("/").removesuffix("/**").removesuffix("/*").removesuffix("**")
+            if fnmatch.fnmatch(root, p.strip("/")) or root == base or (base and root.startswith(base + "/")):
+                found.add(c.name)
+    if not found:
+        raise ValueError(f"no component under {', '.join(paths)}")
+    return found
 
 
 def _test_files(entries, inv: RepoInventory) -> dict[str, int]:

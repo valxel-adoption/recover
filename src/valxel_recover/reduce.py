@@ -99,6 +99,8 @@ def summarize(
             s.sdk_uses += f.sdk_uses
             s.config_endpoints += f.config_endpoints
             s.exposures += f.exposures
+            s.config_values += f.config_values
+            s.rewrites += f.rewrites
             if rec.extract is not None:
                 s.responsibilities += rec.extract.responsibilities
                 terms.update(t.lower() for t in rec.extract.domain_terms)
@@ -108,21 +110,35 @@ def summarize(
 
 
 def attach_repo_facts(
-    repo: str, summaries: list[ComponentSummary], facts: UnitFacts, components: list[Component]
+    repo: str,
+    summaries: list[ComponentSummary],
+    facts: UnitFacts,
+    components: list[Component],
+    scope: set[str] | None = None,
 ) -> list[ComponentSummary]:
     """Facts from a repo's config files and descriptors go to the component whose directory holds the
     file; a file outside every component (a repo-level application.yml, an EAR's conf/) applies to
-    all of the repo's components."""
-    if not summaries and not any(getattr(facts, f) for f in UnitFacts.model_fields):
-        return summaries
-    if not summaries:
-        name = components[0].name if len(components) == 1 else repo
-        summaries = [ComponentSummary(repo=repo, component=name, units=[])]
+    all of the repo's components. With a scope (a run over part of a monorepo), files of components
+    outside it are left alone: those components keep what an earlier run found.
+
+    Every component in scope gets a summary, even one with no code Recover reads (a library in a
+    language it doesn't parse yet), so modules that depend on it still have something to point at."""
     by_name = {s.component: s for s in summaries}
+    in_scope = [c for c in components if scope is None or c.name in scope]
+
+    def get(name: str) -> ComponentSummary:
+        if name not in by_name:
+            by_name[name] = ComponentSummary(repo=repo, component=name, units=[])
+            summaries.append(by_name[name])
+        return by_name[name]
 
     def owners(path: str) -> list[ComponentSummary]:
         comp = component_for_path(path, components)
-        return [by_name[comp.name]] if comp and comp.name in by_name else summaries
+        if comp is not None:
+            return [get(comp.name)] if scope is None or comp.name in scope else []
+        if not summaries:
+            get(in_scope[0].name if len(in_scope) == 1 else repo)
+        return list(summaries)
 
     for t in facts.topics:
         for s in owners(t.evidence.path):
@@ -135,14 +151,22 @@ def attach_repo_facts(
         ("sdk_uses", "sdk_uses"),
         ("config_endpoints", "config_endpoints"),
         ("exposures", "exposures"),
+        ("config_values", "config_values"),
+        ("rewrites", "rewrites"),
     ):
         for item in getattr(facts, field):
             path = item.evidence.path if item.evidence else ""
             for s in owners(path):
                 getattr(s, dest).append(item)
+    for c in in_scope:
+        get(c.name)
+    by_comp = {c.name: c for c in components}
     for s in summaries:
         s.provides_ejb = merge_ejbs(s.provides_ejb)
-    return summaries
+        c = by_comp.get(s.component)
+        if c is not None:
+            s.root, s.role, s.artifacts, s.depends_on, s.owners = c.root, c.role, c.artifacts, c.depends_on, c.owners
+    return sorted(summaries, key=lambda x: x.component)
 
 
 def merge_ejbs(beans: list[EjbBean]) -> list[EjbBean]:
@@ -228,15 +252,20 @@ def _dest_key(name: str) -> str:
 _PLACEHOLDER = re.compile(r"^\$\{([^}:]+)(?::([^}]*))?\}(.*)$")
 
 
-def _expand(target: str, config: dict[str, ConfigEndpoint]) -> tuple[str | None, str | None]:
-    """A target that starts with `${key}`, with the key replaced by the URL its config declares.
-    Returns (target, None), or (None, key) when no config in the repo gives the key a value."""
+def _expand(
+    target: str, config: dict[str, ConfigEndpoint], bases: dict[str, str] | None = None
+) -> tuple[str | None, str | None]:
+    """A target that starts with `${key}`, with the key replaced by the URL (or the base path, such
+    as "/api") its config declares. Returns (target, None), or (None, key) when no config in the
+    repo gives the key a value."""
     m = _PLACEHOLDER.match(target)
     if not m:
         return target, None
     ep = config.get(m.group(1))
     if ep is not None:
         return ep.url().rstrip("/") + m.group(3), None
+    if bases and m.group(1) in bases:
+        return "/" + (bases[m.group(1)].strip("/") + "/" + m.group(3).lstrip("/")).strip("/"), None
     if m.group(2) and "://" in m.group(2):
         return m.group(2).rstrip("/") + m.group(3), None
     return None, m.group(1)
@@ -328,6 +357,57 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
     edges: list[Edge] = []
     unresolved: list[Edge] = []
 
+    def serves(p: ComponentSummary, method: str | None, path: str) -> bool:
+        cp = p.context_path()
+        return any(
+            (_route_matches(r.path, path) or (cp and _route_matches(cp + r.path, path)))
+            and (method in (None, r.method) or r.method == "ANY")
+            for r in p.provides_routes
+        )
+
+    def route(s: ComponentSummary, me: str, method: str | None, path: str, ev: Evidence) -> set[str] | None:
+        """Where a relative call lands. Its own proxy first (a dev server or nginx in front of a
+        frontend), then a component whose routes match (with its context path), then a gateway or
+        ingress whose prefix covers the path. None when the call was linked to an external system."""
+        for rw in sorted(s.rewrites, key=lambda r: -len(r.prefix)):
+            new = rw.apply(path)
+            if new is None:
+                continue
+            if rw.host and is_external_host(rw.host):
+                node = external(EdgeKind.HTTP, rw.host, "config", rw.evidence)
+                link(me, {node}, EdgeKind.HTTP, f"{method or 'ANY'} {path}", [ev, rw.evidence])
+                return None
+            if rw.host:
+                found = component_named(rw.host.split(".", 1)[0], by_key)
+                if found and found != me:
+                    return {found}
+            path = new
+            break
+        direct = {ident[id(p)] for p in summaries if ident[id(p)] != me and serves(p, method, path)}
+        if direct:
+            return direct
+        best: tuple[int, str] | None = None
+        for p in summaries:
+            pid = ident[id(p)]
+            if pid == me:
+                continue
+            for rw in p.rewrites:
+                if rw.host and rw.apply(path) is not None and (best is None or len(rw.prefix) > best[0]):
+                    best = (len(rw.prefix), pid)
+            for x in p.exposures:
+                if x.via not in ("ingress", "route"):
+                    continue
+                # A manifest may sit with one component and route to another by service name.
+                owner = component_named(x.service, by_key) if x.service else pid
+                if owner is None or owner == me:
+                    continue
+                for xp in x.paths:
+                    base = xp.rstrip("/*") or "/"
+                    covers = base != "/" and (path == base or path.startswith(base + "/"))
+                    if covers and (best is None or len(base) > best[0]):
+                        best = (len(base), owner)
+        return {best[1]} if best else set()
+
     def link(me: str, targets: set[str], kind: EdgeKind, detail: str, ev: list[Evidence]) -> None:
         if targets:
             edges.extend(Edge(source=me, target=t, kind=kind, detail=detail, evidence=ev) for t in sorted(targets))
@@ -337,6 +417,7 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
     for s in summaries:
         me = ident[id(s)]
         config = {ep.key: ep for ep in s.config_endpoints}
+        bases = {v.key: v.value for v in s.config_values}
         for c in s.calls:
             ev = [c.evidence]
             if c.kind == "grpc":
@@ -349,7 +430,7 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
                 found = by_key.get(_key(c.target))
                 link(me, {found} if found else set(), EdgeKind.HTTP, c.target, ev)
                 continue
-            target, missing_key = _expand(c.target, config)
+            target, missing_key = _expand(c.target, config, bases)
             if c.kind == "ejb":
                 host = _host_of(target or "")
                 if host and is_external_host(host):
@@ -396,16 +477,9 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
                 link(me, set(), kind, detail, ev)
                 continue
             path = target if target.startswith("/") else "/" + target.split("/", 1)[-1]
-            targets = {
-                ident[id(p)]
-                for p in summaries
-                if ident[id(p)] != me
-                and any(
-                    _route_matches(r.path, path) and (c.method in (None, r.method) or r.method == "ANY")
-                    for r in p.provides_routes
-                )
-            }
-            link(me, targets, kind, detail, ev)
+            routed = route(s, me, c.method, path, c.evidence)
+            if routed is not None:
+                link(me, routed, kind, detail, ev)
 
     # Connections declared in config and descriptors, and vendor SDKs.
     for s in summaries:
@@ -441,6 +515,50 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
             if node not in linked:
                 edges.append(Edge(source=me, target=node, kind=kind, detail=use.system, evidence=[use.evidence]))
                 linked.add(node)
+
+    # Proxies and gateways forward traffic: an edge to each backend they route to.
+    for s in summaries:
+        me = ident[id(s)]
+        for rw in s.rewrites:
+            if not rw.host:
+                continue
+            detail = f"proxy {rw.prefix}"
+            if is_external_host(rw.host):
+                link(
+                    me, {external(EdgeKind.HTTP, rw.host, "config", rw.evidence)}, EdgeKind.HTTP, detail, [rw.evidence]
+                )
+                continue
+            found = component_named(rw.host.split(".", 1)[0], by_key)
+            if found != me:
+                link(me, {found} if found else set(), EdgeKind.HTTP, detail, [rw.evidence])
+
+    # Modules built against other modules of the estate: shared libraries, by artifact name.
+    artifacts: dict[str, set[str]] = defaultdict(set)
+    roots: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for s in summaries:
+        for a in s.artifacts:
+            artifacts[f"{s.repo}|{a}" if a.startswith("dir:") else a].add(ident[id(s)])
+        roots[s.repo].append((s.root, ident[id(s)]))
+    for s in summaries:
+        me = ident[id(s)]
+        seen_dep: set[str] = set()
+        for dep in s.depends_on:
+            if dep.artifact.startswith("dir:"):
+                d = dep.artifact[4:]
+                found = artifacts.get(f"{s.repo}|{dep.artifact}", set())
+                if not found:  # a library package inside a component (Bazel, Go replace)
+                    holders = [(r, i) for r, i in roots[s.repo] if r == "." or d == r or d.startswith(r + "/")]
+                    found = {max(holders, key=lambda h: len(h[0]))[1]} if holders else set()
+            else:
+                found = artifacts.get(dep.artifact, set())
+                if len(found) > 1:
+                    same_repo = {f for f in found if f.startswith(s.repo + "/")}
+                    found = same_repo if len(same_repo) == 1 else set()
+            for target in found - {me} - seen_dep:
+                seen_dep.add(target)
+                edges.append(
+                    Edge(source=me, target=target, kind=EdgeKind.MODULE, detail=dep.artifact, evidence=[dep.evidence])
+                )
 
     consumers: dict[str, list[tuple[str, Evidence]]] = defaultdict(list)
     for s in summaries:

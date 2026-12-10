@@ -2,7 +2,8 @@
 
 Five checks, each `pass`, `warn`, `fail` or `needs_input`:
 
-1. recovered and fresh: the repo's snapshot is at the head of its default branch;
+1. recovered and fresh: nothing under the touched components' directories changed since they were
+   recovered (in a monorepo, commits elsewhere in the repo don't count);
 2. catalogued: every touched component has an approved entry in its domain catalog;
 3. edges seen at runtime: runtime facts cover every edge the touched components take part in;
 4. a safety net: tests under each touched component, and a declared contract (OpenAPI, .proto) for
@@ -19,12 +20,14 @@ feature's first task: raising the touched code in place, never a waiver."""
 from __future__ import annotations
 
 import subprocess
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from .catalog import _provides
-from .models import RuntimeStatus
+from .gitutil import GitError, trees_at
+from .models import EdgeKind, RuntimeStatus
 from .queries import NotFound, estate_graph
 from .store import Store
 
@@ -56,15 +59,18 @@ def _head(source: str) -> str | None:
                 ["git", "ls-remote", "--", source, "HEAD"], capture_output=True, text=True, timeout=30, check=True
             ).stdout
             return out.split()[0] if out.strip() else None
-        out = subprocess.run(
-            ["git", "-C", str(Path(source)), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        ).stdout
+        cmd = ["git", "-C", str(Path(source)), "rev-parse", "HEAD"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True).stdout
         return out.strip() or None
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _trees(source: str, head: str, roots: list[str]) -> dict[str, str] | None:
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            return trees_at(source, head, roots, Path(tmp))
+    except (OSError, subprocess.SubprocessError, GitError):
         return None
 
 
@@ -96,7 +102,7 @@ def readiness(
         wanted = sorted(mine)
     touched = {f"{repo}/{c}" for c in wanted}
     checks = [
-        _fresh(snap.source, snap.commit, head),
+        _fresh(snap, [mine[c] for c in wanted], head),
         _catalogued(touched, catalog),
         _runtime(touched, graph),
         _safety_net(snap, [mine[c] for c in wanted], graph),
@@ -114,23 +120,42 @@ def readiness(
     }
 
 
-def _fresh(source: str, commit: str, head: str | None) -> dict:
-    head = head or _head(source)
+def _fresh(snap, summaries, head: str | None) -> dict:
+    head = head or _head(snap.source)
     if head is None:
         return _check(
             "recovered_and_fresh",
             NEEDS_INPUT,
-            f"recovered at {commit[:12]}, but the head of {source} couldn't be read",
+            f"recovered at {snap.commit[:12]}, but the head of {snap.source} couldn't be read",
             "pass the head commit of the default branch",
         )
-    if head != commit:
+    if head == snap.commit:
+        return _check("recovered_and_fresh", PASS, f"recovered at the head, {snap.commit[:12]}")
+    roots = {s.component: s.root for s in summaries}
+    recorded = {c: snap.component_trees.get(c) for c in roots}
+    now = _trees(snap.source, head, sorted(set(roots.values()))) if all(recorded.values()) else None
+    if now is None:  # no fingerprints to compare: the whole repo has to be at the head
         return _check(
             "recovered_and_fresh",
             FAIL,
-            f"recovered at {commit[:12]}; the default branch is at {head[:12]}",
+            f"recovered at {snap.commit[:12]}; the default branch is at {head[:12]}",
             "run Recover on the repo again (only changed units are mapped)",
         )
-    return _check("recovered_and_fresh", PASS, f"recovered at the head, {commit[:12]}")
+    changed = sorted(c for c, root in roots.items() if now.get(root) != recorded[c])
+    if changed:
+        paths = sorted({roots[c] for c in changed})
+        return _check(
+            "recovered_and_fresh",
+            FAIL,
+            f"changed since they were recovered: {', '.join(changed)}",
+            f"run Recover on {snap.repo} with paths {', '.join(paths)} (only changed units are mapped)",
+        )
+    return _check(
+        "recovered_and_fresh",
+        PASS,
+        f"nothing under the touched components changed since recovery (repo head {head[:12]}, "
+        f"recovered at {snap.commit[:12]})",
+    )
 
 
 def _catalogued(touched: set[str], catalog: list[dict] | None) -> dict:
@@ -160,8 +185,15 @@ def _catalogued(touched: set[str], catalog: list[dict] | None) -> dict:
     return _check("catalogued", PASS, "every touched component has an approved entry")
 
 
+# What traces can show. Module dependencies are build-time; EJB, mail, file, directory, broker and
+# SDK traffic usually isn't traced, so those edges are listed rather than failed.
+_OBSERVABLE = {EdgeKind.HTTP, EdgeKind.GRPC, EdgeKind.TOPIC, EdgeKind.SOAP, EdgeKind.DATABASE}
+
+
 def _runtime(touched: set[str], graph) -> dict:
-    edges = [e for e in graph.edges if e.source in touched or e.target in touched]
+    touching = [e for e in graph.edges if e.source in touched or e.target in touched]
+    edges = [e for e in touching if e.kind in _OBSERVABLE]
+    unobservable = [e for e in touching if e.kind not in _OBSERVABLE and e.kind != EdgeKind.MODULE]
     unseen = [
         f"{e.source} -> {e.target} [{e.kind.value}] {e.detail}" for e in edges if e.runtime == RuntimeStatus.UNKNOWN
     ]
@@ -187,6 +219,10 @@ def _runtime(touched: set[str], graph) -> dict:
         notes += [f"seen only at runtime (the code graph missed it): {x}" for x in runtime_only]
     if code_only:
         notes += [f"in code but not seen at runtime (dead, rare or misnamed): {x}" for x in code_only]
+    if unobservable:
+        notes.append(
+            f"{len(unobservable)} edges of kinds traces rarely show (EJB, mail, file, SDK): check them by hand"
+        )
     if internal_unresolved:
         notes.append(
             f"{len(internal_unresolved)} calls in the estate are unresolved; any of them could be a consumer "

@@ -67,7 +67,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--live", action="store_true", help="map through the LLM gateway instead of parser facts alone")
     run.add_argument("--data-class", default="general")
     run.add_argument("--runtime", help="JSON file of runtime facts (edges seen at runtime) to reconcile against")
-    run.add_argument("--workers", type=int, default=4, help="units mapped at once within a repo")
+    run.add_argument("--workers", type=int, default=None, help="units mapped at once within a repo (default: the cap)")
+    run.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="recover only components under this path (repeatable; globs like services/payments/**)",
+    )
     run.add_argument("--repo-workers", type=int, default=3, help="repos recovered at once")
     run.add_argument("--max-in-flight", type=int, default=16, help="model calls in flight at once, across repos")
 
@@ -81,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     cat.add_argument("--prefix", default="", help="enterprise prefix to strip from organization names")
     cat.add_argument("--overrides", help="YAML mapping repo -> domain")
     cat.add_argument("--existing", help="a directory with catalogs/<id>.yaml to keep owners' work from")
+    cat.add_argument(
+        "--domains-from-owners", action="store_true", help="use each directory's CODEOWNERS team as its domain"
+    )
 
     ready = sub.add_parser("ready", help="check whether a repo is ready for the tool to change it")
     ready.add_argument("repo")
@@ -106,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         scope = []
         for r in args.repos:
             repo, _, rev = r.rpartition("@") if "@" in r and not r.startswith("git@") else (r, "", "")
-            scope.append(RepoScope(repo=repo or r, commit=rev or "HEAD"))
+            scope.append(RepoScope(repo=repo or r, commit=rev or "HEAD", paths=args.path))
         store = _store(args.store)
         runtime = []
         if args.runtime:
@@ -146,7 +155,13 @@ def main(argv: list[str] | None = None) -> int:
                 existing[f.stem] = yaml.safe_load(f.read_text()) or {}
         overrides = yaml.safe_load(Path(args.overrides).read_text()) if args.overrides else None
         try:
-            result = catalog.draft(_store(args.store), prefix=args.prefix, overrides=overrides, existing=existing)
+            result = catalog.draft(
+                _store(args.store),
+                prefix=args.prefix,
+                overrides=overrides,
+                existing=existing,
+                owners_as_domains=args.domains_from_owners,
+            )
         except queries.NotFound as exc:
             print(str(exc), file=sys.stderr)
             return 1

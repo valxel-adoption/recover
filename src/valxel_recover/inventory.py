@@ -11,6 +11,7 @@ from pathlib import Path
 from .gitutil import BlobReader, TreeEntry, top_authors
 from .models import Component, Evidence, RepoInventory
 from .planner import is_skipped, language_of
+from .workspace import bazel_components, codeowners_rules, describe, gradle_modules, owners_for
 
 BUILD_FILES = {
     "pom.xml": "maven",
@@ -57,18 +58,18 @@ def _ci(paths: list[str]) -> list[str]:
     return sorted(found)
 
 
-def _owners(entries: dict[str, TreeEntry], reader: BlobReader) -> list[str]:
+def _codeowners(entries: dict[str, TreeEntry], reader: BlobReader) -> list[tuple[str, list[str]]]:
     for candidate in _CODEOWNERS:
         if candidate in entries:
-            text = reader.read(entries[candidate].blob_sha).decode("utf-8", "replace")
-            owners: list[str] = []
-            for line in text.splitlines():
-                line = line.split("#", 1)[0].strip()
-                for token in line.split()[1:]:
-                    if token.startswith("@") and token not in owners:
-                        owners.append(token)
-            return owners
+            return codeowners_rules(reader.read(entries[candidate].blob_sha).decode("utf-8", "replace"))
     return []
+
+
+def _owners(rules: list[tuple[str, list[str]]]) -> list[str]:
+    owners: list[str] = []
+    for _, names in rules:
+        owners += [n for n in names if n not in owners]
+    return owners
 
 
 GENERIC_DIRS = {"src", "app", "docker", "build", "deploy", "deployment", "server", "service", "main", "cmd"}
@@ -83,6 +84,7 @@ def _component_name(repo_name: str, directory: str) -> str:
 
 
 LEAF_BUILD_FILES = {
+    "project.json",  # Nx
     "pom.xml",
     "build.gradle",
     "build.gradle.kts",
@@ -93,7 +95,9 @@ LEAF_BUILD_FILES = {
 }
 
 
-def _build_targets(repo_name: str, entries: list[TreeEntry], covered: set[str]) -> list[Component]:
+def _build_targets(
+    repo_name: str, entries: list[TreeEntry], covered: set[str], extra_dirs: list[str] = ()
+) -> list[Component]:
     """Build modules as components when nothing else marks them: the leaf directories holding a
     build file (a Maven or Gradle module, an npm package, a Go module). An aggregator with modules
     beneath it is not a component itself."""
@@ -102,6 +106,11 @@ def _build_targets(repo_name: str, entries: list[TreeEntry], covered: set[str]) 
         name = posixpath.basename(e.path)
         if name in LEAF_BUILD_FILES and not is_skipped(e.path):
             dirs.setdefault(posixpath.dirname(e.path) or ".", e.path)
+    present = {posixpath.dirname(e.path) for e in entries}
+    settings = "settings.gradle.kts" if any(e.path == "settings.gradle.kts" for e in entries) else "settings.gradle"
+    for d in extra_dirs:  # modules a Gradle settings file includes without a build file of their own
+        if d not in dirs and any(p == d or p.startswith(d + "/") for p in present):
+            dirs[d] = settings
     leaves = [d for d in dirs if not any(o != d and (d == "." or o.startswith(d.rstrip("/") + "/")) for o in dirs)]
     out = []
     for d in sorted(leaves):
@@ -154,9 +163,38 @@ def find_components(repo_name: str, entries: list[TreeEntry], reader: BlobReader
                     evidence=Evidence(path=e.path, line=1),
                 ),
             )
-    covered = {c.root for c in comps.values() if c.kind == "dockerfile" and c.root != "."}
-    found = list(comps.values()) + _build_targets(repo_name, entries, covered)
-    return sorted(found, key=lambda c: (c.root, c.kind))
+    by_path = {e.path: e for e in entries}
+    bazel = bazel_components(repo_name, entries, reader, _component_name)
+    for b in bazel:
+        comps.setdefault(b.root, b)
+    covered = {c.root for c in comps.values() if c.kind in ("dockerfile", "bazel") and c.root != "."}
+    found = list(comps.values()) + _build_targets(repo_name, entries, covered, gradle_modules(by_path, reader))
+    return sorted(describe(repo_name, _unique_names(found), entries, reader), key=lambda c: (c.root, c.kind))
+
+
+def _unique_names(components: list[Component]) -> list[Component]:
+    """Two modules with the same directory name (libs/cart/state, libs/product/state) get their
+    parent's name too (cart-state, product-state), as many levels as it takes to tell them apart.
+    A Dockerfile and a chart for the same service keep one name."""
+    by_name: dict[str, set[str]] = {}
+    for c in components:
+        if c.kind != "chart":  # a chart deploys a service that has its own name already
+            by_name.setdefault(c.name, set()).add(c.root)
+    out = []
+    for c in components:
+        if c.kind == "chart" or len(by_name.get(c.name, ())) <= 1:
+            out.append(c)
+            continue
+        parts = [p for p in c.root.split("/") if p and p != "."]
+        name = c.name
+        for depth in range(2, len(parts) + 1):
+            candidate = "-".join(parts[-depth:])
+            others = [r for r in by_name[c.name] if r != c.root]
+            if not any("-".join([p for p in r.split("/") if p][-depth:]) == candidate for r in others):
+                name = candidate
+                break
+        out.append(c.model_copy(update={"name": name}))
+    return out
 
 
 def _deploy(entries: list[TreeEntry], reader: BlobReader) -> list[str]:
@@ -189,7 +227,12 @@ def inventory(
     paths = [e.path for e in entries]
     langs = Counter(lang for p in paths if not is_skipped(p) and (lang := language_of(p)))
     by_path = {e.path: e for e in entries}
-    owners = _owners(by_path, reader) or top_authors(repo_path, commit)
+    rules = _codeowners(by_path, reader)
+    owners = _owners(rules) or top_authors(repo_path, commit)
+    components = [
+        c.model_copy(update={"owners": owners_for(c.root, rules) or owners})
+        for c in find_components(repo_name, entries, reader)
+    ]
     return RepoInventory(
         repo=repo_name,
         commit=commit,
@@ -198,5 +241,5 @@ def inventory(
         ci=_ci(paths),
         deploy=_deploy(entries, reader),
         owners=owners,
-        components=find_components(repo_name, entries, reader),
+        components=components,
     )

@@ -25,9 +25,10 @@ import re
 import yaml
 from defusedxml import ElementTree as SafeET
 
-from ..models import Client, EjbBean, Evidence, Exposure, Route, SoapService, Topic, UnitFacts
+from ..models import Client, ConfigValue, EjbBean, Evidence, Exposure, Rewrite, Route, SoapService, Topic, UnitFacts
 from ..planner import is_test_path
-from .endpoints import camel, endpoint_from
+from .endpoints import LOOPBACK, camel, endpoint_from
+from .frontend import base_value, frontend_facts, is_frontend_config
 
 MAX_BYTES = 500_000
 SKIP_PROFILES = {"dev", "local", "test", "tests", "ci", "it", "e2e", "docker", "h2", "mock", "embedded", "unittest"}
@@ -78,12 +79,10 @@ _BUILD_TOOLING = {".mvn", ".gradle", "gradle", ".github", ".circleci", ".gitlab"
 
 
 def _secret(name: str) -> bool:
-    """Files that hold secrets are never read, even for host names."""
+    """Files that hold secrets are never read, even for host names. (A frontend's `.env` is read
+    for its public, browser-bound keys only; see frontend.py.)"""
     return (
-        name == ".env"
-        or "secret" in name
-        or "credential" in name
-        or name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"))
+        "secret" in name or "credential" in name or name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"))
     )
 
 
@@ -96,6 +95,10 @@ def is_config_file(path: str) -> bool:
         return False  # build tool wrappers and CI: they fetch dependencies, the app never calls them
     if profile_of(path) in SKIP_PROFILES:
         return False
+    if is_frontend_config(path):
+        return True
+    if name.startswith(".env") and not _ENV_TEMPLATE.match(name):
+        return False  # .env.local, .env.development, ...
     if name.endswith((".xml", ".wsdl")):
         return True
     if _ENV_TEMPLATE.match(name):
@@ -103,6 +106,8 @@ def is_config_file(path: str) -> bool:
     if name.endswith(".properties"):
         return not name.startswith(("messages", "validationmessages", "log4j", "logging", "i18n"))
     if name.endswith((".yml", ".yaml")):
+        if name in ("chart.yaml", "chart.lock", "requirements.yaml", ".gitlab-ci.yml", "mkdocs.yml"):
+            return False  # chart metadata and tooling: links to homepages and icons, not connections
         if name.startswith(("application", "bootstrap", "values")):
             return True
         parts = lower.split("/")[:-1]
@@ -116,6 +121,8 @@ def config_facts(path: str, raw: bytes) -> UnitFacts:
     lower = path.lower()
     source = raw.decode("utf-8", "replace")
     try:
+        if is_frontend_config(path):
+            return frontend_facts(path, source)
         if lower.endswith(".wsdl") or (lower.endswith(".xml") and _XML_KINDS.search(raw[:5000])):
             return _xml(path, source)
         if lower.endswith((".yml", ".yaml")):
@@ -161,17 +168,98 @@ def _properties(source: str) -> dict[str, str]:
 _INBOUND_KEYS = ("ingress", "server.", "management.server", "route.", "service.")
 
 
+_CONTEXT_PATH_KEYS = {
+    "server.servlet.context-path",
+    "server.servlet.contextpath",
+    "server.context-path",
+    "server.contextpath",
+    "quarkus.http.root-path",
+    "micronaut.server.context-path",
+    "server.servlet-path",
+}
+_GATEWAY_KEY = re.compile(r"^spring\.cloud\.gateway(?:\.[\w.-]+)?\.routes\[(\d+)\]\.(.+)$", re.I)
+_ZUUL_KEY = re.compile(r"^zuul\.routes\.([\w-]+)\.(path|url|serviceid|service-id|strip-prefix|stripprefix)$", re.I)
+
+
 def _flat(path: str, source: str, values: dict[str, object], profile: str | None = None) -> UnitFacts:
     facts = UnitFacts()
     profile = profile or profile_of(path)
+    gateway: dict[str, dict[str, list[str]]] = {}
+    zuul: dict[str, dict[str, str]] = {}
     for key, value in values.items():
-        if key.lower().startswith(_INBOUND_KEYS):
-            continue  # where this service listens or is published, not what it connects to
+        low = key.lower()
         last = key.rsplit(".", 1)[-1].split("[", 1)[0]
-        ep = endpoint_from(key, value, _ev(path, source, last, key), profile)
-        if ep is not None:
-            facts.config_endpoints.append(ep)
+        if low in _CONTEXT_PATH_KEYS and isinstance(value, str) and value.startswith("/"):
+            facts.config_values.append(
+                ConfigValue(key="context-path", value=value, evidence=_ev(path, source, last, key))
+            )
+            continue
+        if m := _GATEWAY_KEY.match(key):
+            gateway.setdefault(m.group(1), {}).setdefault(m.group(2).lower(), []).append(str(value))
+            continue
+        if m := _ZUUL_KEY.match(key):
+            zuul.setdefault(m.group(1), {})[m.group(2).lower().replace("-", "")] = str(value)
+            continue
+        if low.startswith(_INBOUND_KEYS):
+            continue  # where this service listens or is published, not what it connects to
+        base_value(key, value, _ev(path, source, last, key), facts, profile)
+    facts.rewrites += _gateway_routes(path, source, gateway) + _zuul_routes(path, source, zuul)
     return facts
+
+
+def _route_host(uri: str) -> str | None:
+    m = re.match(r"^(?:lb|https?|ws|wss)://([\w.-]+)", uri.strip(), re.I)
+    return m.group(1).lower() if m and m.group(1).lower() not in LOOPBACK else None
+
+
+def _gateway_routes(path: str, source: str, routes: dict[str, dict[str, list[str]]]) -> list[Rewrite]:
+    """Spring Cloud Gateway routes: a Path predicate, a uri (lb://service or a URL), and StripPrefix
+    or RewritePath filters. Both the shortcut ("Path=/api/x/**") and expanded forms are read."""
+    out = []
+    for fields in routes.values():
+        uri = (fields.get("uri") or [""])[0]
+        preds = [v for k, vs in fields.items() if k.startswith("predicates") for v in vs]
+        filters = [v for k, vs in fields.items() if k.startswith("filters") for v in vs]
+        paths = []
+        for p in preds:
+            if p.lower().startswith("path="):
+                paths += [x.strip() for x in p.split("=", 1)[1].split(",")]
+            elif p.startswith("/"):
+                paths.append(p.strip())  # expanded form: args.pattern / args._genkey_0
+        strip, replacement = 0, None
+        for f in filters:
+            if m := re.match(r"(?i)stripprefix\s*=\s*(\d+)", f.strip()):
+                strip = int(m.group(1))
+            elif m := re.match(r"(?i)rewritepath\s*=\s*([^,]+),\s*(.+)", f.strip()):
+                literal = re.split(r"[(\[.*+?$\\]", m.group(1).strip().lstrip("^"), maxsplit=1)[0]
+                replacement = m.group(2).strip().split("$", 1)[0]
+                paths = paths or [literal]
+        for p in paths:
+            out.append(
+                Rewrite(
+                    prefix=p, host=_route_host(uri), strip=strip, replacement=replacement, evidence=_ev(path, source, p)
+                )
+            )
+    return out
+
+
+def _zuul_routes(path: str, source: str, routes: dict[str, dict[str, str]]) -> list[Rewrite]:
+    out = []
+    for name, f in routes.items():
+        if not f.get("path"):
+            continue
+        host = _route_host(f["url"]) if f.get("url") else (f.get("serviceid") or name).lower()
+        keep = str(f.get("stripprefix", "true")).lower() == "false"
+        literal = f["path"].rstrip("*").rstrip("/") or "/"
+        out.append(
+            Rewrite(
+                prefix=f["path"],
+                host=host,
+                replacement=None if keep else "/" if literal != "/" else None,
+                evidence=_ev(path, source, f["path"]),
+            )
+        )
+    return out
 
 
 def _yaml(path: str, source: str) -> UnitFacts:

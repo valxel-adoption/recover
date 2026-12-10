@@ -211,6 +211,8 @@ def coverage(store: Store) -> dict[str, Any]:
                 "job_id": s.job_id,
                 "recovered_at": s.recovered_at.isoformat(),
                 "components": len(s.summaries),
+                "components_discovered": len(s.components_discovered) or len(s.summaries),
+                "not_recovered_yet": sorted(set(s.components_discovered) - {c.component for c in s.summaries}),
                 "needs_review": s.needs_review,
             }
             for s in store.snapshots()

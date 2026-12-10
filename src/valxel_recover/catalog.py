@@ -10,7 +10,9 @@ This module drafts both files a domain owner reviews:
   the facts Recover found and empty fields for the decisions only an owner can make.
 
 Domains come from the organization a repo sits in (one organization per domain), with an optional
-enterprise prefix stripped and explicit overrides for repos that don't follow the layout. A redraft
+enterprise prefix stripped. In a monorepo, where one repo holds several domains, overrides place
+components by path ("acme/platform/services/payments/**": "payments"), and owners_as_domains takes
+each component's domain from the team CODEOWNERS gives its directory. A redraft
 keeps everything an owner wrote. An approved entry stays approved while its interfaces, calls and
 tables are unchanged; when they change it becomes `changed`, with the differences listed, until an
 owner approves it again.
@@ -22,6 +24,8 @@ readiness check asks for one before the tool changes code that reaches that syst
 
 from __future__ import annotations
 
+import fnmatch
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -43,6 +47,32 @@ def domain_of(repo: str, prefix: str = "", overrides: dict[str, str] | None = No
         return UNASSIGNED
     org = repo.split("/", 1)[0]
     return org[len(prefix) :] if prefix and org.startswith(prefix) and len(org) > len(prefix) else org
+
+
+def domain_for(
+    s: ComponentSummary,
+    prefix: str = "",
+    overrides: dict[str, str] | None = None,
+    owners_as_domains: bool = False,
+) -> str:
+    """A component's domain, most specific first: an override naming the component, then the
+    longest override glob covering its directory ("repo/path/**"), then its CODEOWNERS team (when
+    asked), then the repo or its organization."""
+    ident = f"{s.repo}/{s.component}"
+    location = f"{s.repo}/{s.root}" if s.root not in (".", "") else s.repo
+    if overrides:
+        if ident in overrides:
+            return overrides[ident]
+        globs = [k for k in overrides if k.startswith(s.repo + "/") and k != s.repo]
+        for k in sorted(globs, key=len, reverse=True):
+            base = k.removesuffix("/**").removesuffix("/*")
+            if fnmatch.fnmatch(location, k) or location == base or location.startswith(base + "/"):
+                return overrides[k]
+    if owners_as_domains:
+        team = next((o for o in s.owners if o.startswith("@") and "/" in o), None)
+        if team:
+            return re.sub(r"(^team[-_]|[-_]team$)", "", team.split("/", 1)[1].lower())
+    return domain_of(s.repo, prefix, overrides)
 
 
 def _ident(s: ComponentSummary) -> str:
@@ -184,7 +214,8 @@ def _entry(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: 
         "summary": None,
         "data_class": None,
         "slo": None,
-        "owners": list(snap.owners),
+        "owners": list(s.owners or snap.owners),
+        "role": s.role,
         "commit": snap.commit,
         "responsibilities": [{"text": c.text, "evidence": _ev(c.evidence[0])} for c in s.responsibilities][:20],
         "domain_terms": s.domain_terms[:10],
@@ -238,6 +269,7 @@ def draft(
     prefix: str = "",
     overrides: dict[str, str] | None = None,
     existing: dict[str, dict] | None = None,
+    owners_as_domains: bool = False,
 ) -> dict[str, Any]:
     """Draft every domain's map entry and catalog. `existing` holds catalogs already in the
     governance repos, by domain id, so a redraft keeps owners' work."""
@@ -245,7 +277,7 @@ def draft(
 
     graph = estate_graph(store)
     snaps = {s.repo: s for s in store.snapshots()}
-    domain = {_ident(c): domain_of(c.repo, prefix, overrides) for c in graph.components}
+    domain = {_ident(c): domain_for(c, prefix, overrides, owners_as_domains) for c in graph.components}
 
     domains: dict[str, dict] = {}
     catalogs: dict[str, dict] = {}

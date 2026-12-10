@@ -123,3 +123,42 @@ def clone(url: str, dest: Path, rev: str | None = None) -> Path:
     if proc.returncode != 0:
         raise GitError(f"clone failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
     return dest
+
+
+def tree_shas(repo: Path, commit: str, roots: list[str]) -> dict[str, str]:
+    """The git tree of each directory at the commit: a fingerprint that changes exactly when
+    something under the directory changes. "." is the whole repo."""
+    out: dict[str, str] = {}
+    listing = _git(repo, "ls-tree", "-d", "-r", "-z", commit)
+    dirs: dict[str, str] = {}
+    for record in listing.split(b"\0"):
+        if record:
+            meta, _, path = record.partition(b"\t")
+            dirs[path.decode("utf-8", "replace")] = meta.split()[2].decode()
+    for root in roots:
+        if root in (".", ""):
+            out[root] = _git(repo, "rev-parse", f"{commit}^{{tree}}").decode().strip()
+        elif root in dirs:
+            out[root] = dirs[root]
+    return out
+
+
+def trees_at(source: str, rev: str, roots: list[str], workdir: Path) -> dict[str, str]:
+    """Directory fingerprints at a revision of a local repo or an https URL. For a URL, only trees
+    are fetched (no file contents), at depth 1."""
+    if not _REV.match(rev) or rev.startswith("-"):
+        raise GitError(f"not a revision: {rev!r}")
+    if not source.startswith("https://"):
+        repo = Path(source)
+        return tree_shas(repo, resolve_commit(repo, rev), roots)
+    if not _HTTPS_REPO.match(source):
+        raise GitError("only https repository URLs are accepted")
+    dest = workdir / "trees"
+    args = ["git", "clone", "--quiet", "--filter=blob:none", "--depth", "1", "--no-checkout", "--", source, str(dest)]
+    proc = subprocess.run(args, capture_output=True, check=False, timeout=300)
+    if proc.returncode != 0:
+        raise GitError(f"clone failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    if rev != "HEAD":
+        _git(dest, "fetch", "--quiet", "--filter=blob:none", "--depth", "1", "origin", rev)
+        rev = "FETCH_HEAD"
+    return tree_shas(dest, resolve_commit(dest, rev), roots)
