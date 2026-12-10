@@ -454,6 +454,7 @@ class JobStage(StrEnum):
 
 
 class JobCounts(BaseModel):
+    files: dict[str, int] = {}  # every file in scope: "mapped", or why it was left out
     units: int = 0
     cached: int = 0
     mapped: int = 0

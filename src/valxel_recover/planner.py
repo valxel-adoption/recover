@@ -47,6 +47,39 @@ SKIP_DIRS = {
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "testdata", "e2e", "it"}
 GENERATED_SUFFIXES = (".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.ts", "_grpc.pb.go", ".min.js", ".d.ts", ".gen.go")
 
+# Code Recover can't map yet. Reported by extension so unread scripts, SQL and other languages
+# show up in the job instead of vanishing with images and docs.
+UNREAD_CODE = {
+    ".sql",
+    ".pls",
+    ".pks",
+    ".pkb",
+    ".sh",
+    ".bash",
+    ".ksh",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".pl",
+    ".rb",
+    ".php",
+    ".cs",
+    ".vb",
+    ".kt",
+    ".scala",
+    ".groovy",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".cbl",
+    ".cob",
+    ".cpy",
+    ".jcl",
+    ".rexx",
+    ".tcl",
+}
+
 MAX_FILE_BYTES = 200_000
 DEFAULT_TOKEN_BUDGET = 12_000
 
@@ -89,16 +122,36 @@ def cache_key(repo: str, unit_id: str, blob_shas: Iterable[str]) -> str:
     return h.hexdigest()
 
 
+def skip_reason(e: TreeEntry, include_tests: bool = False) -> str | None:
+    """Why a file is not mapped, or None when it is."""
+    if not language_of(e.path):
+        ext = posixpath.splitext(e.path)[1].lower()
+        return f"unread code {ext}" if ext in UNREAD_CODE else "not code"
+    if is_skipped(e.path):
+        return "vendored or generated"
+    if e.size == 0:
+        return "empty"
+    if e.size > MAX_FILE_BYTES:
+        return "too large"
+    if not include_tests and is_test_path(e.path):
+        return "test"
+    return None
+
+
 def source_files(entries: Iterable[TreeEntry], include_tests: bool = False) -> list[FileRef]:
-    files = []
+    return [
+        FileRef(path=e.path, blob_sha=e.blob_sha, size=e.size, language=language_of(e.path))
+        for e in entries
+        if skip_reason(e, include_tests) is None
+    ]
+
+
+def coverage(entries: Iterable[TreeEntry], include_tests: bool = False) -> dict[str, int]:
+    """Every file counted once: 'mapped', or the reason it was left out."""
+    out: dict[str, int] = defaultdict(int)
     for e in entries:
-        lang = language_of(e.path)
-        if not lang or is_skipped(e.path) or e.size > MAX_FILE_BYTES or e.size == 0:
-            continue
-        if not include_tests and is_test_path(e.path):
-            continue
-        files.append(FileRef(path=e.path, blob_sha=e.blob_sha, size=e.size, language=lang))
-    return files
+        out[skip_reason(e, include_tests) or "mapped"] += 1
+    return dict(out)
 
 
 def plan_units(

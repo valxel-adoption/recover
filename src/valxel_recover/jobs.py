@@ -42,7 +42,7 @@ from .models import (
     utcnow,
 )
 from .parsers import config_facts, contract_facts, facts_for, is_config_file, is_contract_file, wsdl_services
-from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_skipped, is_test_path, plan_units
+from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, coverage, is_skipped, is_test_path, plan_units
 from .reduce import attach_repo_facts, component_for, component_for_path, join, resolve_runtime, summarize
 from .store import Store
 from .validate import validate
@@ -217,7 +217,11 @@ class Runner:
             # change reads a handful of files, not the repo.
             sources = {f.path: reader.read(f.blob_sha) for u in todo for f in u.files}
 
+        roots = [c.root for c in inv.components if in_scope is None or c.name in in_scope]
+        files = coverage(e for e in entries if in_scope is None or any(_under(e.path, r) for r in roots))
         with lock:
+            for reason, n in files.items():
+                job.counts.files[reason] = job.counts.files.get(reason, 0) + n
             job.counts.units += len(units)
             job.counts.cached += cached
         self._update(job, lock, JobStage.MAP, repo=name)
@@ -331,6 +335,10 @@ class Runner:
             data_class=job.data_class,
         )
         return record, (calls, tokens_in, tokens_out)
+
+
+def _under(path: str, root: str) -> bool:
+    return root in ("", ".") or path == root or path.startswith(root + "/")
 
 
 def _scoped(components, paths: list[str]) -> set[str] | None:
