@@ -137,7 +137,7 @@ def test_coverage_separates_third_party_hosts(tmp_path):
     store = InMemoryStore()
     recover(store, repo)
     cov = queries.coverage(store)
-    assert cov["external_hosts"] == {"api.stripe.com": ["pay/svc"]}
+    assert [(x["id"], x["users"]) for x in cov["external_systems"]] == [("external:http:api.stripe.com", ["pay/svc"])]
     assert [c["detail"] for c in cov["unresolved_internal"]] == ["GET http://ledger.default.svc.cluster.local/entries"]
 
 

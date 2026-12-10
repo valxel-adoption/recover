@@ -85,6 +85,8 @@ def test_api_runs_jobs_and_answers_queries(estate, tmp_path):
     assert set(draft["catalogs"]) == {"orders", "platform"}
     ready = client.post("/v1/readiness", json={"repo": "orders", "head": "0" * 40}, headers=AUTH).json()
     assert ready["ready"] is False and ready["checks"][0]["status"] == "fail"
+    assert client.get("/v1/query/external", headers=AUTH).json() == {"systems": []}
+    assert client.get("/v1/query/external", params={"of": "nope"}, headers=AUTH).status_code == 404
     bad = client.post("/v1/readiness", json={"repo": "orders", "components": ["nope"]}, headers=AUTH)
     assert bad.status_code == 404
 
@@ -144,6 +146,7 @@ def test_mcp_tools_are_read_only_and_answer(recovered):
         "consumers_of",
         "impact_of_change",
         "estate_coverage",
+        "external_systems",
         "readiness_check",
         "repo_status",
     }

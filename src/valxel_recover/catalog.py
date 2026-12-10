@@ -13,7 +13,12 @@ Domains come from the organization a repo sits in (one organization per domain),
 enterprise prefix stripped and explicit overrides for repos that don't follow the layout. A redraft
 keeps everything an owner wrote. An approved entry stays approved while its interfaces, calls and
 tables are unchanged; when they change it becomes `changed`, with the differences listed, until an
-owner approves it again."""
+owner approves it again.
+
+Each entry also lists the external systems the component reaches (third-party APIs, databases,
+queue managers, mail, file and directory servers, vendor SDKs) and how it is exposed outside the
+estate. Owners record a `test_double` for each external dependency (sandbox, stub or contract): the
+readiness check asks for one before the tool changes code that reaches that system."""
 
 from __future__ import annotations
 
@@ -21,7 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .models import ComponentSummary, EdgeKind, RepoSnapshot, SystemGraph
-from .reduce import _route_matches
+from .reduce import _SOAP_SUFFIXES, _ejb_name, _route_matches, _stem
 from .store import Store
 
 UNASSIGNED = "unassigned"
@@ -85,6 +90,23 @@ def _provides(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domai
         items.append(
             _iface("grpc", g.service, g.service in declared_grpc, consumers, visibility(consumers), g.evidence)
         )
+    for b in s.provides_ejb:
+        if b.kind in ("message-driven", "entity"):
+            continue  # MDBs are reached through their queue; entity beans through their callers
+        names = {b.name, *b.interfaces}
+        consumers = sorted({e.source for e in incoming if e.kind == EdgeKind.EJB and _ejb_target(e.detail) & names})
+        # A remote or local business interface is the bean's declared contract.
+        items.append(_iface("ejb", b.name, bool(b.interfaces), consumers, visibility(consumers), b.evidence))
+    declared_soap = {_stem(n, _SOAP_SUFFIXES) for n in snap.declared.soap}
+    soap_in = [e for e in incoming if e.kind == EdgeKind.SOAP]
+    for w in s.provides_soap:
+        stems = {_stem(n, _SOAP_SUFFIXES) for n in (w.name, w.port or "", w.interface or "") if n}
+        matched = {e.source for e in soap_in if _stem(_soap_target(e.detail), _SOAP_SUFFIXES) in stems}
+        if len(s.provides_soap) == 1:  # a client that found this component by host means this service
+            matched |= {e.source for e in soap_in}
+        consumers = sorted(matched)
+        declared = bool(stems & declared_soap)
+        items.append(_iface("soap", w.name, declared, consumers, visibility(consumers), w.evidence))
     for t in s.produces:
         consumers = sorted(
             {e.target for e in graph.edges if e.source == me and e.kind == EdgeKind.TOPIC and e.detail == t.name}
@@ -97,6 +119,15 @@ def _provides(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domai
             seen.add((i["kind"], i["name"]))
             out.append(i)
     return out
+
+
+def _ejb_target(detail: str) -> set[str]:
+    name = _ejb_name(detail)
+    return {name, name.removesuffix("Home"), name.removesuffix("Remote"), name.removesuffix("Local")}
+
+
+def _soap_target(detail: str) -> str:
+    return detail.rstrip("/").rsplit("/", 1)[-1] if "/" in detail else detail
 
 
 def _iface(kind: str, name: str, declared: bool, consumers: list[str], visibility: str, ev: Any) -> dict:
@@ -134,6 +165,18 @@ def _entry(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: 
         if e.target == me and e.kind == EdgeKind.TOPIC
     ]
     tables = sorted({t.table for t in s.tables})
+    externals = {}
+    for e in graph.edges:
+        if e.source == me and e.target and e.target.startswith("external:") and e.target not in externals:
+            externals[e.target] = {
+                "id": e.target,
+                "kind": e.kind.value,
+                "via": e.detail,
+                "evidence": _ev(e.evidence[0]) if e.evidence else None,
+                "runtime": e.runtime.value,
+                "test_double": None,  # owners: sandbox, stub or contract
+            }
+    exposed = [{"via": x.via, "host": x.host, "paths": x.paths} for x in graph.exposures if x.component == me]
     return {
         "id": me,
         "status": "draft",
@@ -148,6 +191,8 @@ def _entry(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: 
         "provides": _provides(s, snap, graph, domain),
         "consumes": sorted(consumes, key=lambda c: (c["kind"], c["name"])),
         "tables": [{"name": t, "shared_with": [c for c in graph.shared_tables.get(t, []) if c != me]} for t in tables],
+        "external_dependencies": sorted(externals.values(), key=lambda x: x["id"]),
+        "exposed": exposed,
     }
 
 
@@ -156,6 +201,11 @@ def _fingerprint(entry: dict) -> set[str]:
         {f"provides {i['kind']} {i['name']}" for i in entry.get("provides", [])}
         | {f"consumes {c['kind']} {c['name']} from {c['provider']}" for c in entry.get("consumes", [])}
         | {f"table {t['name']}" for t in entry.get("tables", [])}
+        | {f"external {x['id']}" for x in entry.get("external_dependencies", [])}
+        | {
+            f"exposed {x['via']} {x.get('host') or '-'} {','.join(x.get('paths') or [])}"
+            for x in entry.get("exposed", [])
+        }
     )
 
 
@@ -166,6 +216,9 @@ def _merge(new: dict, old: dict) -> dict:
             merged[f] = old[f]
     if old.get("owners"):
         merged["owners"] = old["owners"]
+    doubles = {x.get("id"): x.get("test_double") for x in old.get("external_dependencies", []) if x.get("test_double")}
+    for x in merged.get("external_dependencies", []):
+        x["test_double"] = doubles.get(x["id"], x.get("test_double"))
     for k, v in old.items():  # fields an owner added that this module doesn't know about
         if k not in merged:
             merged[k] = v
@@ -208,6 +261,7 @@ def draft(
                 "components": [],
                 "depends_on": {},
                 "used_by": {},
+                "external_systems": {},
             },
         )
         dm["repos"][c.repo] = snap.commit
@@ -219,6 +273,11 @@ def draft(
 
     for e in graph.edges:
         if e.target is None:
+            continue
+        if e.target.startswith("external:"):
+            d = domain.get(e.source)
+            if d:
+                domains[d]["external_systems"][e.target] = domains[d]["external_systems"].get(e.target, 0) + 1
             continue
         # A dependency runs from the caller to the provider; for a topic, from consumer to producer.
         caller, provider = (e.target, e.source) if e.kind == EdgeKind.TOPIC else (e.source, e.target)
@@ -245,4 +304,5 @@ def draft(
         dm["components"] = sorted(dm["components"])
         dm["depends_on"] = dict(sorted(dm["depends_on"].items()))
         dm["used_by"] = dict(sorted(dm["used_by"].items()))
+        dm["external_systems"] = dict(sorted(dm["external_systems"].items()))
     return {"domains": dict(sorted(domains.items())), "catalogs": dict(sorted(catalogs.items()))}

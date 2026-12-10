@@ -117,7 +117,7 @@ def looks_like_route(path: str) -> bool:
 
 
 def looks_like_url(value: str) -> bool:
-    return value.startswith(("http://", "https://", "/", "{param}")) and " " not in value
+    return value.startswith(("http://", "https://", "/", "{param}", "${")) and " " not in value
 
 
 Visitor = Callable[[ts.Node], None]

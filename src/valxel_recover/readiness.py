@@ -7,7 +7,9 @@ Five checks, each `pass`, `warn`, `fail` or `needs_input`:
 3. edges seen at runtime: runtime facts cover every edge the touched components take part in;
 4. a safety net: tests under each touched component, and a declared contract (OpenAPI, .proto) for
    every interface another component uses;
-5. a deployment adapter is registered for the repo.
+5. a deployment adapter is registered for the repo;
+6. every external system the touched components reach has a test double (a sandbox, a stub or a
+   contract) recorded in the catalog, so a change can be tested without calling the real system.
 
 Recover answers what it can see. The catalog and the adapter live elsewhere, so the caller passes
 them; without them those checks say `needs_input` rather than guess. A repo is ready when no check
@@ -23,7 +25,7 @@ from typing import Any
 
 from .catalog import _provides
 from .models import RuntimeStatus
-from .queries import NotFound, estate_graph, external_host
+from .queries import NotFound, estate_graph
 from .store import Store
 
 PASS, WARN, FAIL, NEEDS_INPUT = "pass", "warn", "fail", "needs_input"
@@ -99,6 +101,7 @@ def readiness(
         _runtime(touched, graph),
         _safety_net(snap, [mine[c] for c in wanted], graph),
         _adapter(adapter),
+        _externals(touched, graph, catalog),
     ]
     ready = all(c["status"] in (PASS, WARN) for c in checks)
     return {
@@ -170,7 +173,7 @@ def _runtime(touched: set[str], graph) -> dict:
         for e in edges
         if e.runtime == RuntimeStatus.RUNTIME_ONLY
     ]
-    internal_unresolved = [c for c in graph.unresolved_calls if external_host(c) is None]
+    internal_unresolved = graph.unresolved_calls
     if unseen:
         return _check(
             "edges_seen_at_runtime",
@@ -238,3 +241,44 @@ def _adapter(adapter: dict | None) -> dict:
     if missing:
         return _check("deployment_adapter", WARN, f"{name}: falls back where the pipeline lacks support", items=missing)
     return _check("deployment_adapter", PASS, f"{name}: full support")
+
+
+TEST_DOUBLES = {"sandbox", "stub", "contract"}
+
+
+def _externals(touched: set[str], graph, catalog: list[dict] | None) -> dict:
+    deps = sorted(
+        {(e.source, e.target) for e in graph.edges if e.source in touched and (e.target or "").startswith("external:")}
+    )
+    exposed = []
+    for x in graph.exposures:
+        if x.component in touched and x.via != "context-root":
+            where = (f" at {x.host}" if x.host else "") + (f" {', '.join(x.paths)}" if x.paths else "")
+            exposed.append(f"{x.component} is reached from outside via {x.via}{where}")
+    if not deps:
+        return _check("external_systems", WARN if exposed else PASS, "no external systems reached", items=exposed)
+    if catalog is None:
+        return _check(
+            "external_systems",
+            NEEDS_INPUT,
+            f"{len(deps)} external dependencies; their test doubles are recorded in the domain catalog",
+            "pass the domain catalog's entries",
+            [f"{s} -> {t}" for s, t in deps],
+        )
+    doubles = {
+        (e.get("id"), x.get("id")): x.get("test_double") for e in catalog for x in e.get("external_dependencies") or []
+    }
+    missing = [f"{s} -> {t}" for s, t in deps if doubles.get((s, t)) not in TEST_DOUBLES]
+    if missing:
+        return _check(
+            "external_systems",
+            FAIL,
+            "external systems without a sandbox, stub or contract to test against",
+            "record a test double (sandbox, stub or contract) for each external system in the catalog, "
+            "and provide it in the change-set environment",
+            missing + exposed,
+        )
+    status = WARN if exposed else PASS
+    return _check(
+        "external_systems", status, f"{len(deps)} external dependencies, each with a test double", items=exposed
+    )

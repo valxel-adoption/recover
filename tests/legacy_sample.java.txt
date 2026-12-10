@@ -1,0 +1,48 @@
+package com.acme.claims;
+
+@Stateless(name = "ClaimService", mappedName = "ejb/ClaimService")
+@Remote(ClaimServiceRemote.class)
+public class ClaimServiceBean implements ClaimServiceRemote, ClaimServiceLocal {
+    @EJB private PolicyServiceLocal policy;
+    @EJB(lookup = "java:global/billing/BillingService") private BillingRemote billing;
+    @Resource(lookup = "jms/ClaimEvents") private Queue claimEvents;
+    @WebServiceRef(wsdlLocation = "https://partner.example.com/ws/Fraud?wsdl") private FraudService fraud;
+    @Value("${bureau.base-url}") private String bureauUrl;
+
+    public Claim file(Claim c) {
+        Object home = new InitialContext().lookup("ejb/AdjusterHome");
+        new InitialContext().lookup("jdbc/ClaimsDS");
+        restTemplate.postForObject(bureauUrl + "/v2/score", c, Score.class);
+        Payment port = new PaymentService().getPaymentServicePort();
+        ((BindingProvider) port).getRequestContext().put(BindingProvider.ENDPOINT_ADDRESS_PROPERTY, paymentUrl);
+        Service svc = Service.create(new URL("https://gov.example.org/ws/Verify?wsdl"), new QName("urn:gov", "VerifyService"));
+        jmsTemplate.convertAndSend("CLAIMS.AUDIT", c);
+        MQQueue q = qMgr.accessQueue("LEDGER.IN", CMQC.MQOO_OUTPUT);
+        webServiceTemplate.marshalSendAndReceive("http://rates.internal/ws", req);
+        return c;
+    }
+}
+
+@MessageDriven(activationConfig = {
+    @ActivationConfigProperty(propertyName = "destinationType", propertyValue = "javax.jms.Queue"),
+    @ActivationConfigProperty(propertyName = "destination", propertyValue = "jms/ClaimIntake") })
+public class ClaimIntakeMDB implements MessageListener { public void onMessage(Message m) {} }
+
+public class LegacyAdjusterBean implements SessionBean { }
+
+@WebService(serviceName = "ClaimStatusService", portName = "ClaimStatusPort", endpointInterface = "com.acme.claims.ClaimStatus")
+public class ClaimStatusImpl implements ClaimStatus {
+    @WebMethod public String status(String id) { return "ok"; }
+    public void helper() {}
+}
+
+@WebService public interface ClaimStatus { String status(String id); }
+
+@FeignClient(name = "rates", url = "${rates.url}")
+interface RatesClient { @GetMapping("/rates/{code}") Rate get(@PathVariable String code); }
+
+public class Routes extends RouteBuilder {
+    public void configure() {
+        from("jms:queue:CLAIMS.IN").to("cxf:http://partner.example.com/ws/Notify?dataFormat=PAYLOAD").to("sftp://files.partner.example.com/out?password=x");
+    }
+}

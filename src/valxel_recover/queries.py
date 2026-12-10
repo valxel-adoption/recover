@@ -7,9 +7,8 @@ carries the evidence it rests on."""
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
-from .models import ComponentSummary, Edge, EdgeKind, SystemGraph
+from .models import ComponentSummary, SystemGraph
 from .store import Store
 
 
@@ -60,17 +59,23 @@ def find_capability(store: Store, query: str, limit: int = 20) -> list[dict[str,
 
 
 def _resolve(graph: SystemGraph, target: str) -> set[str]:
-    """Components a name refers to: a component, a gRPC service, a route or a topic."""
+    """Components a name refers to: a component, a gRPC service, an EJB, a SOAP service, a route or a
+    topic. An external system (its id or label, such as "api.stripe.com") refers to itself."""
     t = target.strip()
     idents = {_ident(s) for s in graph.components}
     if t in idents:
         return {t}
+    ext = {x.id for x in graph.externals if t in (x.id, x.label)}
+    if ext:
+        return ext
     by_name = {s.component.lower(): _ident(s) for s in graph.components}
     if t.lower() in by_name:
         return {by_name[t.lower()]}
     found = set()
     for s in graph.components:
         if any(g.service == t for g in s.provides_grpc) or any(p.name == t for p in s.produces):
+            found.add(_ident(s))
+        if any(b.name == t or t in b.interfaces for b in s.provides_ejb) or any(w.name == t for w in s.provides_soap):
             found.add(_ident(s))
         if any(f"{r.method} {r.path}" == t or r.path == t for r in s.provides_routes):
             found.add(_ident(s))
@@ -137,44 +142,66 @@ def repo_status(store: Store, repo: str) -> dict[str, Any]:
     }
 
 
-# Hosts with these endings are inside the cluster or the company, not a third party.
-_INTERNAL_SUFFIXES = (".svc", ".svc.cluster.local", ".cluster.local", ".local", ".internal", ".localhost")
+def external_systems(store: Store, target: str | None = None) -> dict[str, Any]:
+    """The systems outside the estate and who uses them. With a target: a component's external
+    dependencies, or the users of one external system (by id or label, e.g. "api.stripe.com")."""
+    graph = estate_graph(store)
+    to_ext = [e for e in graph.edges if e.target and e.target.startswith("external:")]
+
+    def users(node_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "component": e.source,
+                "kind": e.kind.value,
+                "detail": e.detail,
+                "runtime": e.runtime.value,
+                "evidence": [_ev(v) for v in e.evidence],
+            }
+            for e in to_ext
+            if e.target == node_id
+        ]
+
+    nodes = {x.id: x for x in graph.externals}
+    if target:
+        idents = {_ident(s) for s in graph.components}
+        comps = {target} if target in idents else {i for i in idents if i.endswith("/" + target)}
+        if comps:
+            return {
+                "components": sorted(comps),
+                "external": [
+                    {
+                        "id": e.target,
+                        "kind": e.kind.value,
+                        "detail": e.detail,
+                        "runtime": e.runtime.value,
+                        "evidence": [_ev(v) for v in e.evidence],
+                    }
+                    for e in to_ext
+                    if e.source in comps
+                ],
+            }
+        matches = [x for x in graph.externals if target in (x.id, x.label) or target.lower() in x.label]
+        if not matches:
+            raise NotFound(f"no component or external system matches {target!r}")
+        return {"systems": [{**_node(x), "users": users(x.id)} for x in matches]}
+    return {"systems": [{**_node(x), "users": sorted({u["component"] for u in users(x.id)})} for x in nodes.values()]}
 
 
-def external_host(call: Edge) -> str | None:
-    """The third-party host an unresolved HTTP call goes to, if it names one ("api.stripe.com").
-    Calls without one (a bare service name, a gRPC service, a relative route, a Feign client) point
-    inside the estate: either at a repo not recovered yet or at something Recover cannot see."""
-    if call.kind != EdgeKind.HTTP or "://" not in call.detail:
-        return None
-    host = urlsplit(call.detail.split(" ", 1)[-1]).hostname or ""
-    if "." not in host or host.endswith(_INTERNAL_SUFFIXES) or host.replace(".", "").isdigit():
-        return None
-    return host
+def _node(x: Any) -> dict[str, Any]:
+    out = {"id": x.id, "kind": x.kind.value, "label": x.label, "sources": x.sources}
+    if x.possibly:
+        out["possibly_component"] = x.possibly
+    return out
 
 
 def coverage(store: Store) -> dict[str, Any]:
-    """What the estate graph covers so far: the repos recovered, and the calls it cannot place yet.
-    Internal unresolved calls are the ones a later batch may resolve; external hosts are third
-    parties and stay outside the graph."""
+    """What the estate graph covers so far: the repos recovered, the calls it cannot place yet (a
+    later batch may resolve them), the external systems it found and what is reachable from outside."""
     graph = estate_graph(store)
-    internal: list[dict[str, Any]] = []
-    external: dict[str, list[str]] = {}
-    for call in graph.unresolved_calls:
-        host = external_host(call)
-        if host:
-            external.setdefault(host, [])
-            if call.source not in external[host]:
-                external[host].append(call.source)
-        else:
-            internal.append(
-                {
-                    "caller": call.source,
-                    "kind": call.kind.value,
-                    "detail": call.detail,
-                    "evidence": _ev(call.evidence[0]) if call.evidence else None,
-                }
-            )
+    users: dict[str, set[str]] = {}
+    for e in graph.edges:
+        if e.target and e.target.startswith("external:"):
+            users.setdefault(e.target, set()).add(e.source)
     return {
         "built_at": graph.built_at.isoformat() if graph.built_at else None,
         "repos": [
@@ -190,6 +217,17 @@ def coverage(store: Store) -> dict[str, Any]:
         ],
         "components": len(graph.components),
         "edges": len(graph.edges),
-        "unresolved_internal": internal,
-        "external_hosts": {h: sorted(v) for h, v in sorted(external.items())},
+        "unresolved_internal": [
+            {
+                "caller": c.source,
+                "kind": c.kind.value,
+                "detail": c.detail,
+                "evidence": _ev(c.evidence[0]) if c.evidence else None,
+            }
+            for c in graph.unresolved_calls
+        ],
+        "external_systems": [{**_node(x), "users": sorted(users.get(x.id, ()))} for x in graph.externals],
+        "exposed": [
+            {"component": x.component, "via": x.via, "host": x.host, "paths": x.paths} for x in graph.exposures
+        ],
     }

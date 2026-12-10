@@ -53,6 +53,34 @@ old one is forgotten.
 Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
 service written in one shows up as an unresolved call, not a wrong edge.
 
+### J2EE, SOA and config
+
+| What | Providers from | Callers from |
+| --- | --- | --- |
+| EJB | `@Stateless`/`@Stateful`/`@Singleton`/`@MessageDriven`, EJB 2.x bean classes, `ejb-jar.xml`, WebLogic and JBoss descriptors (JNDI names) | `@EJB`, `ejb-ref`/`ejb-local-ref`, JNDI lookups |
+| SOAP | `@WebService`, `sun-jaxws.xml`, CXF `jaxws:endpoint`, Camel `cxf:` consumers | generated stubs (`getXPort()`, `@WebServiceClient`), `@WebServiceRef`, `Service.create`, `BindingProvider` addresses, Spring-WS, CXF `jaxws:client`, `JaxWsPortProxyFactoryBean`, Axis locators, Mule `ws:consumer-config` |
+| Queues | MDB destinations, `@JmsListener`, `@RabbitListener`, listener containers, Camel and Mule consumers | `JmsTemplate`, `@Resource` queues, `createQueue`, IBM MQ `accessQueue`, Rabbit templates, Camel and Mule producers |
+| HTTP | servlet mappings (`web.xml`), Camel and Mule listeners | RMI, HTTP invoker and Hessian proxies; URLs built from `@Value("${key}")` fields resolve through config |
+
+Config and descriptors name the systems a component connects to: Spring `application`/`bootstrap`
+YAML and properties (by profile; dev, local and test profiles skipped), other `.properties`, `.env`
+templates, Helm values, Kubernetes ConfigMaps and container env, `web.xml` env entries, Spring XML
+bean properties, Tomcat `server.xml`/`context.xml`, JBoss datasources, WebLogic JDBC modules, and
+WSDL addresses. Each value is reduced to scheme, host, port and database or service name;
+credentials, query strings and options are never stored, and evidence quotes the key, not the
+value. Secret files, test resources and build-tool wrappers aren't read.
+
+### External systems and exposure
+
+Whatever a component reaches outside the estate becomes a node, `external:<kind>:<label>`, with
+evidence: third-party HTTP and SOAP hosts, databases (`oracle@db01.corp/ledger`), brokers and
+queue managers, mail, file and directory servers, app servers (`t3://`, `iiop://`, RMI), and vendor
+SDKs found from imports (AWS, GCP, Azure, Stripe, Braintree, PayPal, Adyen, Twilio, SendGrid,
+Salesforce, IBM MQ, TIBCO EMS, CICS, IBM i, mail, SFTP, LDAP). Ingress, OpenShift Routes, Helm
+ingress values, EAR context roots and runtime entry points record which components are reached
+from outside. Runtime facts confirm external edges too. See
+[ADR 0003](docs/adr/0003-legacy-estates-and-external-systems.md).
+
 ## Catalog drafts and the readiness check
 
 The estate graph records what the code does. The domain catalog adds what people decide, and
@@ -63,8 +91,10 @@ Recover drafts it for them:
   organization a repo sits in (`--prefix acme-` turns `acme-payments` into `payments`); an
   overrides file places repos that don't follow that layout.
 - **Domain catalog** (`catalogs/<id>.yaml`, for the domain's `governance` repo): one entry per
-  component, with its owners, responsibilities, the interfaces it provides (declared in a contract
-  or not; public, internal or with no known consumer), what it consumes, and its tables. Summary,
+  component, with its owners, responsibilities, the interfaces it provides (HTTP, gRPC, EJB, SOAP,
+  topics; declared in a contract or not; public, internal or with no known consumer), what it
+  consumes, its tables, its external dependencies (each with a `test_double` for owners to set),
+  and how it is exposed. Summary,
   data class and SLO are left for the owners. Entries start as `draft`.
 
 A redraft (`--existing`) keeps everything owners wrote. An approved entry stays approved while its
@@ -82,6 +112,7 @@ which becomes the feature's first task:
 | `edges_seen_at_runtime` | Runtime facts cover every edge of the touched components; runtime-only and code-only edges are listed |
 | `safety_net` | Each touched component has tests, and every interface others use has an OpenAPI or .proto contract |
 | `deployment_adapter` | An adapter is registered (the caller passes it); missing capabilities list the fallback the tool uses |
+| `external_systems` | Every external system a touched component reaches has a `test_double` (sandbox, stub or contract) in the catalog; external exposure is listed |
 
 Runtime facts can name services the way observability does (`cartservice`); Recover maps each
 name to a component, exactly or by suffix, and holds back facts it can't place until it can.
@@ -132,6 +163,7 @@ All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
 | `DELETE /v1/estate/repos/{repo}` | Take a retired repo out of the estate and rejoin |
 | `POST /v1/estate/catalog/draft` | Draft every domain's map entry and catalog: `{"prefix", "overrides", "existing"}` |
 | `POST /v1/readiness` | The readiness report: `{"repo", "components"?, "head"?, "catalog"?, "adapter"?}` |
+| `GET /v1/query/external?of=` | External systems and their users; with a component, its external dependencies; with a system, its users |
 | `GET /v1/query/capabilities?q=` | Components that already do something |
 | `GET /v1/query/consumers?of=` | Who calls a component, gRPC service, route or topic |
 | `GET /v1/query/impact?of=&depth=` | Who is affected by a change, by level, and shared tables |
@@ -142,8 +174,8 @@ cloned shallow and blob-filtered.
 
 ## MCP tools
 
-`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage`, `readiness_check` and
-`repo_status`: the same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
+`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage`, `external_systems`,
+`readiness_check` and `repo_status`: the same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
 
 ## Data
 

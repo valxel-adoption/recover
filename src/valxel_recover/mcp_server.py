@@ -54,6 +54,13 @@ def build_server(store: Store) -> Any:
         return answer(queries.coverage)
 
     @mcp.tool(annotations=read_only)
+    def external_systems(target: str = "") -> str:
+        """Systems outside the estate (third-party APIs, databases, queue managers, mail, file and
+        directory servers, app servers, vendor SDKs) and who uses them, with evidence. With a
+        component, its external dependencies; with a system ("api.stripe.com"), its users."""
+        return answer(queries.external_systems, target or None)
+
+    @mcp.tool(annotations=read_only)
     def readiness_check(repo: str, components: list[str] | None = None) -> str:
         """Whether a legacy repo is ready for the tool to change it: recovered at its head, edges seen
         at runtime, tests and declared contracts in place. The catalog and deployment-adapter checks

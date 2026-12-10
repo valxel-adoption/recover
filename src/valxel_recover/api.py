@@ -155,6 +155,10 @@ def create_app(store: Store, runner: Runner, *, api_key: str | None = None, repo
     def impact(of: str = Query(min_length=1, max_length=300), depth: int = Query(2, ge=1, le=5)) -> dict[str, Any]:
         return found(queries.impact_of_change, store, of, depth)
 
+    @app.get("/v1/query/external", dependencies=[Depends(auth)])
+    def external(of: str | None = Query(None, max_length=300)) -> dict[str, Any]:
+        return found(queries.external_systems, store, of)
+
     @app.get("/v1/query/repos/{repo:path}/status", dependencies=[Depends(auth)])
     def repo_status(repo: str) -> dict[str, Any]:
         return queries.repo_status(store, repo)

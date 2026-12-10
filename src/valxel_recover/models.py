@@ -41,8 +41,10 @@ class GrpcService(BaseModel):
 class Client(BaseModel):
     """An outbound call this code makes."""
 
-    kind: Literal["http", "grpc", "feign"]
-    target: str  # URL template, host, gRPC service or Feign client name
+    kind: Literal["http", "grpc", "feign", "ejb", "soap"]
+    # URL template (may start with ${config.key}), host, gRPC service, Feign client name, EJB name or
+    # JNDI name, SOAP service name or endpoint URL
+    target: str
     method: str | None = None
     evidence: Evidence
 
@@ -50,8 +52,70 @@ class Client(BaseModel):
 class Topic(BaseModel):
     name: str
     direction: Literal["produce", "consume"]
-    system: str = "kafka"  # kafka, jms, celery, ...
+    system: str = "kafka"  # kafka, jms, ibm-mq, activemq, amqp, celery, ...
     evidence: Evidence
+
+
+class EjbBean(BaseModel):
+    """An Enterprise JavaBean this code provides, from annotations or ejb-jar.xml."""
+
+    name: str
+    kind: Literal["stateless", "stateful", "singleton", "message-driven", "entity", "session"]
+    interfaces: list[str] = []  # remote, local, home and business interfaces (simple names)
+    jndi: list[str] = []
+    implementation: str | None = None  # the bean class, when a descriptor names it
+    evidence: Evidence
+
+
+class SoapService(BaseModel):
+    """A SOAP web service this code provides (JAX-WS, CXF, Axis, sun-jaxws.xml)."""
+
+    name: str
+    port: str | None = None
+    interface: str | None = None
+    address: str | None = None  # path the service is published at, when declared
+    operations: list[str] = []
+    evidence: Evidence
+
+
+class SdkUse(BaseModel):
+    """A vendor SDK or protocol library that talks to a system outside the estate."""
+
+    system: str  # "aws-s3", "stripe", "ibm-mq", "smtp", ...
+    kind: Literal["sdk", "messaging", "mail", "file", "directory", "database"]
+    evidence: Evidence
+
+
+class ConfigEndpoint(BaseModel):
+    """A connection a config file or deployment descriptor declares. Only the parts needed to name
+    the system are kept: never credentials, query strings or the raw value."""
+
+    key: str
+    kind: Literal["http", "soap", "database", "messaging", "mail", "file", "directory", "ejb"]
+    system: str | None = None  # oracle, postgresql, ibm-mq, activemq, kafka, ...
+    scheme: str | None = None
+    host: str
+    port: int | None = None
+    name: str | None = None  # database, service or queue manager
+    path: str | None = None  # for HTTP and SOAP endpoints
+    profile: str | None = None  # Spring profile or environment the file belongs to
+    evidence: Evidence
+
+    def url(self) -> str:
+        port = f":{self.port}" if self.port else ""
+        return f"{self.scheme or 'http'}://{self.host}{port}{self.path or ''}"
+
+
+class Exposure(BaseModel):
+    """How a component is reached from outside: an ingress or route, an EAR context root, or
+    traffic seen entering it at runtime."""
+
+    via: Literal["ingress", "route", "context-root", "runtime"]
+    service: str | None = None  # the name the manifest routes to; matched to a component
+    component: str | None = None  # "repo/component", once matched
+    host: str | None = None
+    paths: list[str] = []
+    evidence: Evidence | None = None
 
 
 class Entity(BaseModel):
@@ -74,6 +138,11 @@ class UnitFacts(BaseModel):
     topics: list[Topic] = []
     entities: list[Entity] = []
     config_keys: list[ConfigKey] = []
+    ejbs: list[EjbBean] = []
+    soap_services: list[SoapService] = []
+    sdk_uses: list[SdkUse] = []
+    config_endpoints: list[ConfigEndpoint] = []
+    exposures: list[Exposure] = []
 
     def extend(self, other: UnitFacts) -> None:
         for name in UnitFacts.model_fields:
@@ -199,13 +268,38 @@ class ComponentSummary(BaseModel):
     calls: list[Client] = []
     tables: list[Entity] = []
     domain_terms: list[str] = []
+    provides_ejb: list[EjbBean] = []
+    provides_soap: list[SoapService] = []
+    sdk_uses: list[SdkUse] = []
+    config_endpoints: list[ConfigEndpoint] = []
+    exposures: list[Exposure] = []
 
 
 class EdgeKind(StrEnum):
     HTTP = "http"
     GRPC = "grpc"
-    TOPIC = "topic"
+    TOPIC = "topic"  # any message destination inside the estate: Kafka topics, JMS and MQ queues
     TABLE = "table"
+    EJB = "ejb"
+    SOAP = "soap"
+    DATABASE = "database"
+    MESSAGING = "messaging"  # a broker or queue manager outside the estate
+    MAIL = "mail"
+    FILE = "file"  # SFTP, FTP, file drops
+    DIRECTORY = "directory"  # LDAP
+    SDK = "sdk"  # a vendor SDK: cloud services, payment processors, SaaS
+
+
+class ExternalSystem(BaseModel):
+    """Something the estate talks to that isn't one of its recovered components: a third-party API,
+    a shared database, a queue manager, a mail or file server, a vendor SDK's service."""
+
+    id: str  # "external:<kind>:<label>", e.g. external:http:api.stripe.com, external:database:oracle@db01/ledger
+    kind: EdgeKind
+    label: str
+    sources: list[str] = []  # code, config, sdk, runtime
+    evidence: list[Evidence] = []
+    possibly: str | None = None  # a recovered component whose name the host starts with
 
 
 class RuntimeStatus(StrEnum):
@@ -241,6 +335,8 @@ class SystemGraph(BaseModel):
     edges: list[Edge]
     shared_tables: dict[str, list[str]] = {}  # table -> components that touch it
     unresolved_calls: list[Edge] = []
+    externals: list[ExternalSystem] = []
+    exposures: list[Exposure] = []
     built_at: datetime | None = None
 
 
@@ -267,6 +363,7 @@ class DeclaredContracts(BaseModel):
 
     routes: list[str] = []  # "METHOD /path"
     grpc: list[str] = []  # service names
+    soap: list[str] = []  # WSDL service names
 
 
 # --- Jobs ----------------------------------------------------------------------------------------

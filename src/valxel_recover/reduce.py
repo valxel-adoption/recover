@@ -2,10 +2,18 @@
 matches each outbound call to the component that serves it:
 - gRPC: a client of service X to the component whose code implements X (not one that only carries a
   copy of the .proto, which many do);
-- HTTP: by host when the URL names a component, else by route template;
-- topics: producers to consumers of the same topic;
+- HTTP: by host when the URL names a component, else by route template; a URL that starts with a
+  config key (`${bureau.url}/score`) is resolved from the component's config first;
+- EJB: an @EJB injection, ejb-ref or JNDI lookup to the bean whose name, interfaces or JNDI name it
+  uses;
+- SOAP: a client to the service with that name, or by the host of its address;
+- topics and queues: producers to consumers of the same destination;
 - tables: components that touch the same table are flagged as sharing it.
-Runtime facts from Discover then mark each edge confirmed, code-only or runtime-only."""
+Whatever a component reaches outside the estate becomes an external system node with evidence: a
+third-party URL in code or config, a datasource, a broker or queue manager, a mail, file or
+directory server, an app server's provider URL, a vendor SDK. Ingress, routes and EAR context roots
+mark which components are reached from outside. Runtime facts from Discover then mark each edge
+confirmed, code-only or runtime-only, including edges to external systems."""
 
 from __future__ import annotations
 
@@ -18,14 +26,19 @@ from urllib.parse import urlsplit
 from .models import (
     Component,
     ComponentSummary,
+    ConfigEndpoint,
     Edge,
     EdgeKind,
+    EjbBean,
     Evidence,
+    Exposure,
+    ExternalSystem,
     ExtractRecord,
     RuntimeFact,
     RuntimeStatus,
     SystemGraph,
     Unit,
+    UnitFacts,
 )
 from .validate import normalize_route
 
@@ -81,6 +94,11 @@ def summarize(
             s.produces += [t for t in f.topics if t.direction == "produce"]
             s.consumes += [t for t in f.topics if t.direction == "consume"]
             s.tables += f.entities
+            s.provides_ejb += f.ejbs
+            s.provides_soap += f.soap_services
+            s.sdk_uses += f.sdk_uses
+            s.config_endpoints += f.config_endpoints
+            s.exposures += f.exposures
             if rec.extract is not None:
                 s.responsibilities += rec.extract.responsibilities
                 terms.update(t.lower() for t in rec.extract.domain_terms)
@@ -89,22 +107,154 @@ def summarize(
     return summaries
 
 
+def attach_repo_facts(
+    repo: str, summaries: list[ComponentSummary], facts: UnitFacts, components: list[Component]
+) -> list[ComponentSummary]:
+    """Facts from a repo's config files and descriptors go to the component whose directory holds the
+    file; a file outside every component (a repo-level application.yml, an EAR's conf/) applies to
+    all of the repo's components."""
+    if not summaries and not any(getattr(facts, f) for f in UnitFacts.model_fields):
+        return summaries
+    if not summaries:
+        name = components[0].name if len(components) == 1 else repo
+        summaries = [ComponentSummary(repo=repo, component=name, units=[])]
+    by_name = {s.component: s for s in summaries}
+
+    def owners(path: str) -> list[ComponentSummary]:
+        comp = component_for_path(path, components)
+        return [by_name[comp.name]] if comp and comp.name in by_name else summaries
+
+    for t in facts.topics:
+        for s in owners(t.evidence.path):
+            (s.produces if t.direction == "produce" else s.consumes).append(t)
+    for field, dest in (
+        ("routes", "provides_routes"),
+        ("clients", "calls"),
+        ("ejbs", "provides_ejb"),
+        ("soap_services", "provides_soap"),
+        ("sdk_uses", "sdk_uses"),
+        ("config_endpoints", "config_endpoints"),
+        ("exposures", "exposures"),
+    ):
+        for item in getattr(facts, field):
+            path = item.evidence.path if item.evidence else ""
+            for s in owners(path):
+                getattr(s, dest).append(item)
+    for s in summaries:
+        s.provides_ejb = merge_ejbs(s.provides_ejb)
+    return summaries
+
+
+def merge_ejbs(beans: list[EjbBean]) -> list[EjbBean]:
+    """One bean per name: ejb-jar.xml names a bean and its class, the class is found in code, and
+    vendor descriptors add JNDI names. A class a descriptor names becomes part of that bean."""
+    implemented = {b.implementation: b.name for b in beans if b.implementation}
+    merged: dict[str, EjbBean] = {}
+    for b in beans:
+        name = implemented.get(b.name, b.name) if not b.implementation else b.name
+        if name not in merged:
+            merged[name] = b.model_copy(update={"name": name})
+            continue
+        m = merged[name]
+        generic = m.kind == "session" and b.kind != "session"
+        merged[name] = m.model_copy(
+            update={
+                "interfaces": sorted(set(m.interfaces) | set(b.interfaces)),
+                "jndi": sorted(set(m.jndi) | set(b.jndi)),
+                "implementation": m.implementation or b.implementation,
+                "kind": b.kind if generic else m.kind,
+                "evidence": b.evidence if b.implementation and not m.implementation else m.evidence,
+            }
+        )
+    return list(merged.values())
+
+
+_LOOPBACK = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+_INTERNAL_SUFFIXES = (".svc", ".svc.cluster.local", ".cluster.local", ".local", ".internal", ".localhost")
+
+
+def is_external_host(host: str | None) -> bool:
+    """A host outside the estate: a dotted name or an address, other than loopback and in-cluster
+    names. A bare name ("orders") is taken to be a service inside the estate."""
+    h = (host or "").lower().strip("[]")
+    if not h or h in _LOOPBACK:
+        return False
+    return "." in h and not h.endswith(_INTERNAL_SUFFIXES)
+
+
+def _host_of(target: str) -> str | None:
+    if "://" not in target:
+        return None
+    try:
+        return urlsplit(target).hostname
+    except ValueError:
+        return None
+
+
+_EJB_SUFFIXES = ("remotehome", "localhome", "home", "remote", "local", "bean", "ejb", "impl")
+_SOAP_SUFFIXES = ("webservice", "service", "endpoint", "port", "impl", "soap", "ws")
+
+
+def _stem(name: str, suffixes: tuple[str, ...]) -> str:
+    """The name without its conventional suffixes: TradeBeanRemote, TradeBean and Trade are one."""
+    k = _key(name)
+    for _ in range(3):
+        for suf in suffixes:
+            if k.endswith(suf) and len(k) > len(suf) + 2:
+                k = k[: -len(suf)]
+                break
+        else:
+            break
+    return k
+
+
+def _ejb_name(target: str) -> str:
+    """The bean a reference names: "java:global/app/mod/OrderBean!com.x.Order" -> OrderBean,
+    "ejb/OrderHome" -> OrderHome."""
+    t = target.split("!", 1)[0]
+    return t.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _dest_key(name: str) -> str:
+    """Destinations as code and descriptors spell them: "java:comp/env/jms/Orders", "jms/Orders",
+    "queue://ORDERS" and "Orders" are the same queue."""
+    n = re.sub(
+        r"^(java:comp/env/|java:app/|java:global/|java:module/|java:/|queue://|topic://)", "", name.strip(), flags=re.I
+    )
+    n = re.sub(r"^(jms|queue|topic)/", "", n, flags=re.I)
+    return n.lower()
+
+
+_PLACEHOLDER = re.compile(r"^\$\{([^}:]+)(?::([^}]*))?\}(.*)$")
+
+
+def _expand(target: str, config: dict[str, ConfigEndpoint]) -> tuple[str | None, str | None]:
+    """A target that starts with `${key}`, with the key replaced by the URL its config declares.
+    Returns (target, None), or (None, key) when no config in the repo gives the key a value."""
+    m = _PLACEHOLDER.match(target)
+    if not m:
+        return target, None
+    ep = config.get(m.group(1))
+    if ep is not None:
+        return ep.url().rstrip("/") + m.group(3), None
+    if m.group(2) and "://" in m.group(2):
+        return m.group(2).rstrip("/") + m.group(3), None
+    return None, m.group(1)
+
+
+def _label(ep: ConfigEndpoint) -> str:
+    if ep.kind == "database":
+        base = f"{ep.system or 'db'}@{ep.host}"
+        return f"{base}/{ep.name}".lower() if ep.name else base.lower()
+    if ep.kind in ("messaging", "ejb"):
+        return f"{ep.system or ep.kind}@{ep.host}".lower()
+    return ep.host.lower()
+
+
 def _route_matches(template: str, concrete: str) -> bool:
     a = normalize_route(template).split("/")
     b = normalize_route(concrete).split("/")
     return len(a) == len(b) and all(x == y or "{param}" in (x, y) for x, y in zip(a, b, strict=True))
-
-
-def _host_component(target: str, by_key: dict[str, str]) -> str | None:
-    """The component a URL's host names: exactly, or as the end of a longer module name
-    (customers-service -> spring-petclinic-customers-service). None when no single one matches."""
-    try:
-        host = urlsplit(target).hostname if "://" in target else None
-    except ValueError:
-        return None
-    if not host:
-        return None
-    return component_named(host.split(".", 1)[0], by_key)
 
 
 def component_named(name: str, by_key: dict[str, str]) -> str | None:
@@ -127,8 +277,10 @@ def resolve_runtime(summaries: list[ComponentSummary], facts: Iterable[RuntimeFa
     by_key = {_key(s.component): f"{s.repo}/{s.component}" for s in summaries}
     out = []
     for f in facts:
-        src = f.source if f.source in idents else component_named(f.source, by_key)
-        dst = f.target if f.target in idents else component_named(f.target, by_key)
+        # External systems ("external:http:api.stripe.com") and inbound traffic ("external:inbound")
+        # keep their ids; only component ends are mapped.
+        src = f.source if f.source in idents or f.source.startswith("external:") else component_named(f.source, by_key)
+        dst = f.target if f.target in idents or f.target.startswith("external:") else component_named(f.target, by_key)
         if src and dst and src != dst:
             out.append(f.model_copy(update={"source": src, "target": dst}))
     return out
@@ -137,58 +289,166 @@ def resolve_runtime(summaries: list[ComponentSummary], facts: Iterable[RuntimeFa
 def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ()) -> SystemGraph:
     ident = {id(s): f"{s.repo}/{s.component}" for s in summaries}
     by_key = {_key(s.component): ident[id(s)] for s in summaries}
+    runtime = list(runtime)
 
     grpc_providers: dict[str, set[str]] = defaultdict(set)
+    ejb_providers: dict[str, set[str]] = defaultdict(set)
+    soap_providers: dict[str, set[str]] = defaultdict(set)
     for s in summaries:
+        me = ident[id(s)]
         for g in s.provides_grpc:
-            grpc_providers[g.service].add(ident[id(s)])
+            grpc_providers[g.service].add(me)
+        for b in s.provides_ejb:
+            for name in [b.name, *b.interfaces, *(_ejb_name(j) for j in b.jndi)]:
+                ejb_providers[_stem(name, _EJB_SUFFIXES)].add(me)
+        for w in s.provides_soap:
+            names = [w.name, w.port or "", w.interface or ""]
+            if w.address:
+                names.append(w.address.rstrip("/*").rsplit("/", 1)[-1])
+            for name in names:
+                if name:
+                    soap_providers[_stem(name, _SOAP_SUFFIXES)].add(me)
+
+    externals: dict[str, ExternalSystem] = {}
+
+    def external(kind: EdgeKind, label: str, source: str, ev: Evidence | None) -> str:
+        node_id = f"external:{kind.value}:{label}"
+        node = externals.get(node_id)
+        if node is None:
+            first = label.split("@", 1)[-1].split(".", 1)[0].split("/", 1)[0]
+            node = externals[node_id] = ExternalSystem(
+                id=node_id, kind=kind, label=label, possibly=by_key.get(_key(first)) if "." in label else None
+            )
+        if source not in node.sources:
+            node.sources.append(source)
+        if ev is not None and len(node.evidence) < 10 and ev not in node.evidence:
+            node.evidence.append(ev)
+        return node_id
 
     edges: list[Edge] = []
     unresolved: list[Edge] = []
+
+    def link(me: str, targets: set[str], kind: EdgeKind, detail: str, ev: list[Evidence]) -> None:
+        if targets:
+            edges.extend(Edge(source=me, target=t, kind=kind, detail=detail, evidence=ev) for t in sorted(targets))
+        else:
+            unresolved.append(Edge(source=me, target=None, kind=kind, detail=detail, evidence=ev))
+
     for s in summaries:
         me = ident[id(s)]
+        config = {ep.key: ep for ep in s.config_endpoints}
         for c in s.calls:
             ev = [c.evidence]
             if c.kind == "grpc":
                 providers = grpc_providers.get(c.target, set())
                 if me in providers:
                     continue  # a client of its own service (a shipped stub, a health check)
-                targets = providers
-                kind, detail = EdgeKind.GRPC, c.target
-            elif c.kind == "feign":
+                link(me, providers, EdgeKind.GRPC, c.target, ev)
+                continue
+            if c.kind == "feign":
                 found = by_key.get(_key(c.target))
-                targets = {found} if found else set()
-                kind, detail = EdgeKind.HTTP, c.target
-            else:
-                kind, detail = EdgeKind.HTTP, f"{c.method or 'ANY'} {c.target}"
-                host = _host_component(c.target, by_key)
-                if host:
-                    targets = {host} - {me}
-                elif "://" in c.target:
-                    targets = set()  # an external host
+                link(me, {found} if found else set(), EdgeKind.HTTP, c.target, ev)
+                continue
+            target, missing_key = _expand(c.target, config)
+            if c.kind == "ejb":
+                host = _host_of(target or "")
+                if host and is_external_host(host):
+                    system = "rmi" if (target or "").startswith("rmi:") else "app-server"
+                    link(
+                        me, {external(EdgeKind.EJB, f"{system}@{host}", "code", c.evidence)}, EdgeKind.EJB, c.target, ev
+                    )
                 else:
-                    path = c.target if c.target.startswith("/") else "/" + c.target.split("/", 1)[-1]
-                    targets = {
-                        ident[id(p)]
-                        for p in summaries
-                        if ident[id(p)] != me
-                        and any(
-                            _route_matches(r.path, path) and (c.method in (None, r.method) or r.method == "ANY")
-                            for r in p.provides_routes
-                        )
-                    }
-            if targets:
-                edges += [Edge(source=me, target=t, kind=kind, detail=detail, evidence=ev) for t in sorted(targets)]
-            else:
-                unresolved.append(Edge(source=me, target=None, kind=kind, detail=detail, evidence=ev))
+                    providers = ejb_providers.get(_stem(_ejb_name(c.target), _EJB_SUFFIXES), set())
+                    if me in providers:
+                        continue  # a bean of its own: a call inside the component
+                    if not providers and _ejb_name(c.target) != c.target:
+                        providers = ejb_providers.get(_key(_ejb_name(c.target)), set()) - {me}
+                    link(me, providers if len(providers) == 1 else set(), EdgeKind.EJB, c.target, ev)
+                continue
+            kind = EdgeKind.SOAP if c.kind == "soap" else EdgeKind.HTTP
+            detail = c.target if kind == EdgeKind.SOAP else f"{c.method or 'ANY'} {c.target}"
+            if target is None:  # ${key} with no value in the repo's config
+                unresolved.append(
+                    Edge(
+                        source=me, target=None, kind=kind, detail=f"{detail} (no config for {missing_key})", evidence=ev
+                    )
+                )
+                continue
+            host = _host_of(target)
+            if host and is_external_host(host):
+                link(me, {external(kind, host.lower(), "code", c.evidence)}, kind, detail, ev)
+                continue
+            if host and host.lower() in _LOOPBACK:
+                continue  # calls to itself or a sidecar
+            if host:
+                found = component_named(host.split(".", 1)[0], by_key)
+                if found and found != me:
+                    link(me, {found}, kind, detail, ev)
+                    continue
+                if found == me:
+                    continue
+            if kind == EdgeKind.SOAP:
+                name = target.rstrip("/").rsplit("/", 1)[-1] if "/" in target else target
+                providers = soap_providers.get(_stem(name, _SOAP_SUFFIXES), set()) - {me}
+                link(me, providers if len(providers) == 1 else set(), kind, detail, ev)
+                continue
+            if host:
+                link(me, set(), kind, detail, ev)
+                continue
+            path = target if target.startswith("/") else "/" + target.split("/", 1)[-1]
+            targets = {
+                ident[id(p)]
+                for p in summaries
+                if ident[id(p)] != me
+                and any(
+                    _route_matches(r.path, path) and (c.method in (None, r.method) or r.method == "ANY")
+                    for r in p.provides_routes
+                )
+            }
+            link(me, targets, kind, detail, ev)
+
+    # Connections declared in config and descriptors, and vendor SDKs.
+    for s in summaries:
+        me = ident[id(s)]
+        linked = {e.target for e in edges if e.source == me}
+        config_systems = set()
+        for ep in s.config_endpoints:
+            kind = EdgeKind(ep.kind)
+            if is_external_host(ep.host):
+                node = external(kind, _label(ep), "config", ep.evidence)
+                config_systems.add(ep.system or ep.kind)
+                if node not in linked:
+                    edges.append(Edge(source=me, target=node, kind=kind, detail=ep.key, evidence=[ep.evidence]))
+                    linked.add(node)
+                continue
+            found = component_named(ep.host.split(".", 1)[0], by_key)
+            if found == me or found in linked:
+                continue
+            if found:
+                edges.append(
+                    Edge(source=me, target=found, kind=kind, detail=f"configured: {ep.key}", evidence=[ep.evidence])
+                )
+                linked.add(found)
+            elif ep.kind in ("http", "soap", "ejb"):
+                unresolved.append(
+                    Edge(source=me, target=None, kind=kind, detail=f"{ep.key} -> {ep.host}", evidence=[ep.evidence])
+                )
+        for use in s.sdk_uses:
+            if use.system in config_systems:
+                continue  # config names the actual server, which says more than the library
+            kind = EdgeKind.SDK if use.kind == "sdk" else EdgeKind(use.kind)
+            node = external(kind, use.system, "sdk", use.evidence)
+            if node not in linked:
+                edges.append(Edge(source=me, target=node, kind=kind, detail=use.system, evidence=[use.evidence]))
+                linked.add(node)
 
     consumers: dict[str, list[tuple[str, Evidence]]] = defaultdict(list)
     for s in summaries:
         for t in s.consumes:
-            consumers[t.name].append((ident[id(s)], t.evidence))
+            consumers[_dest_key(t.name)].append((ident[id(s)], t.evidence))
     for s in summaries:
         for t in s.produces:
-            for target, ev in consumers.get(t.name, []):
+            for target, ev in consumers.get(_dest_key(t.name), []):
                 if target != ident[id(s)]:
                     edges.append(
                         Edge(
@@ -206,9 +466,58 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
             tables[e.table].add(ident[id(s)])
     shared = {t: sorted(owners) for t, owners in sorted(tables.items()) if len(owners) > 1}
 
+    exposures: list[Exposure] = []
+    seen_exposure: set[tuple] = set()
+    for s in summaries:
+        for x in s.exposures:
+            comp = component_named(x.service, by_key) if x.service else ident[id(s)]
+            if x.service and comp is None:
+                continue  # routes to a service that isn't recovered (yet)
+            key = (comp, x.via, x.host, tuple(x.paths))
+            if key not in seen_exposure:
+                seen_exposure.add(key)
+                exposures.append(x.model_copy(update={"component": comp}))
+
+    inbound = [r for r in runtime if r.source == "external:inbound"]
+    for r in inbound:
+        key = (r.target, "runtime", None, (r.detail,))
+        if key not in seen_exposure:
+            seen_exposure.add(key)
+            exposures.append(Exposure(via="runtime", component=r.target, paths=[r.detail]))
+    facts = [_same_external(r, externals) for r in runtime if r.source != "external:inbound"]
+    for r in facts:
+        if r.target.startswith("external:") and r.target not in externals:
+            kind_text, _, label = r.target[len("external:") :].partition(":")
+            kind = EdgeKind(kind_text) if kind_text in EdgeKind._value2member_map_ else EdgeKind.HTTP
+            externals[r.target] = ExternalSystem(id=r.target, kind=kind, label=label or r.target, sources=["runtime"])
+        elif r.target in externals and "runtime" not in externals[r.target].sources:
+            externals[r.target].sources.append("runtime")
+
     edges = _dedupe(edges)
-    _reconcile(edges, list(runtime))
-    return SystemGraph(components=summaries, edges=edges, shared_tables=shared, unresolved_calls=_dedupe(unresolved))
+    _reconcile(edges, facts)
+    return SystemGraph(
+        components=summaries,
+        edges=edges,
+        shared_tables=shared,
+        unresolved_calls=_dedupe(unresolved),
+        externals=sorted(externals.values(), key=lambda x: x.id),
+        exposures=exposures,
+    )
+
+
+def _host_part(label: str) -> str:
+    return label.split("@", 1)[-1].split("/", 1)[0].lower()
+
+
+def _same_external(fact: RuntimeFact, externals: dict[str, ExternalSystem]) -> RuntimeFact:
+    """Traces name an external system by what they see: a SOAP endpoint is plain HTTP to them, and a
+    database span may not carry the database's name. When the id isn't known but exactly one
+    external system has the same host, the fact is about that one."""
+    if not fact.target.startswith("external:") or fact.target in externals:
+        return fact
+    host = _host_part(fact.target.split(":", 2)[-1])
+    same = [x.id for x in externals.values() if _host_part(x.label) == host]
+    return fact.model_copy(update={"target": same[0]}) if len(same) == 1 else fact
 
 
 def _dedupe(edges: list[Edge]) -> list[Edge]:
@@ -228,6 +537,12 @@ def _reconcile(edges: list[Edge], runtime: list[RuntimeFact]) -> None:
         return
     observed_kinds = {r.kind for r in runtime}
     seen: dict[tuple[str, str, EdgeKind], RuntimeFact] = {(r.source, r.target, r.kind): r for r in runtime}
+    # An external system is confirmed by any traffic to it: config may call it SOAP, traces HTTP.
+    for r in runtime:
+        if r.target.startswith("external:"):
+            for e in edges:
+                if e.source == r.source and e.target == r.target and e.kind != r.kind:
+                    seen.setdefault((e.source, e.target, e.kind), r)
     matched: set[tuple[str, str, EdgeKind]] = set()
     for e in edges:
         if e.target is None:
@@ -239,8 +554,9 @@ def _reconcile(edges: list[Edge], runtime: list[RuntimeFact]) -> None:
             matched.add(k)
         elif e.kind in observed_kinds:
             e.runtime = RuntimeStatus.CODE_ONLY
+    matched_pairs = {(s, t) for s, t, _ in matched}
     for k, r in seen.items():
-        if k not in matched:
+        if k not in matched and not (r.target.startswith("external:") and (r.source, r.target) in matched_pairs):
             edges.append(
                 Edge(
                     source=r.source,

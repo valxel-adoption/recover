@@ -123,6 +123,7 @@ def test_readiness_before_and_after_raising_the_repo(estate):
         "edges_seen_at_runtime": "fail",
         "safety_net": "fail",
         "deployment_adapter": "needs_input",
+        "external_systems": "pass",
     }
     safety = next(c for c in report["checks"] if c["check"] == "safety_net")
     assert "orders: GET /api/orders/{param} is used by others but has no OpenAPI contract" in safety["items"]
@@ -147,6 +148,7 @@ def test_readiness_before_and_after_raising_the_repo(estate):
         "edges_seen_at_runtime": "pass",
         "safety_net": "warn",
         "deployment_adapter": "warn",
+        "external_systems": "pass",
     }
     fallbacks = next(c for c in report["checks"] if c["check"] == "deployment_adapter")["items"]
     assert [f.split(":")[0] for f in fallbacks] == ["change_set_envs", "flags", "cohort_metrics"]

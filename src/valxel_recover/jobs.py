@@ -40,9 +40,9 @@ from .models import (
     UnitFacts,
     utcnow,
 )
-from .parsers import contract_facts, facts_for, is_contract_file
-from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_test_path, plan_units
-from .reduce import component_for_path, join, resolve_runtime, summarize
+from .parsers import config_facts, contract_facts, facts_for, is_config_file, is_contract_file, wsdl_services
+from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_skipped, is_test_path, plan_units
+from .reduce import attach_repo_facts, component_for_path, join, resolve_runtime, summarize
 from .store import Store
 from .validate import validate
 
@@ -181,9 +181,17 @@ class Runner:
             self._update(job, lock, JobStage.PLAN, repo=name)
             units = plan_units(name, entries, self.token_budget)
             contracts = UnitFacts()
+            repo_config = UnitFacts()  # config files and deployment descriptors
+            declared_soap: set[str] = set()
             for e in entries:
-                if is_contract_file(e.path) and e.size < 500_000:
+                if e.size >= 500_000 or is_skipped(e.path):
+                    continue
+                if is_contract_file(e.path):
                     contracts.extend(contract_facts(e.path, reader.read(e.blob_sha)))
+                if is_config_file(e.path):
+                    raw = reader.read(e.blob_sha)
+                    repo_config.extend(config_facts(e.path, raw))
+                    declared_soap.update(wsdl_services(e.path, raw))
             sources = {f.path: reader.read(f.blob_sha) for u in units for f in u.files}
 
         with lock:
@@ -232,8 +240,11 @@ class Runner:
                 declared=DeclaredContracts(
                     routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
                     grpc=sorted({g.service for g in contracts.grpc_services}),
+                    soap=sorted(declared_soap),
                 ),
-                summaries=summarize(name, units, records, inv.components),
+                summaries=attach_repo_facts(
+                    name, summarize(name, units, records, inv.components), repo_config, inv.components
+                ),
             )
         )
         self._update(job, lock, JobStage.DONE, repo=name)
