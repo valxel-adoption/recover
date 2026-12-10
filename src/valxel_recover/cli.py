@@ -1,0 +1,107 @@
+"""valxel-recover: run a job locally, serve the jobs API, or serve the MCP tools.
+
+valxel-recover run ../microservices-demo --store .recover      # offline, parser facts only
+valxel-recover run https://github.com/org/repo --live          # through the LLM gateway
+valxel-recover serve --store /var/lib/recover                  # the jobs API
+valxel-recover mcp --store /var/lib/recover                    # MCP tools over stdio
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+
+from .extract import ExtractionClient, GatewayClient, StubClient
+from .jobs import Runner, new_job
+from .models import RepoScope, RuntimeFact
+from .store import FileStore, InMemoryStore, Store
+
+
+def _store(path: str | None) -> Store:
+    return FileStore(Path(path)) if path else InMemoryStore()
+
+
+def _client(live: bool, job_labels: dict[str, str] | None = None) -> ExtractionClient:
+    return GatewayClient(labels=job_labels) if live else StubClient()
+
+
+def _summary(store: Store, job_id: str) -> dict:
+    job = store.get_job(job_id)
+    graph = store.get_graph(job_id)
+    assert job is not None
+    out: dict = {"job_id": job.job_id, "stage": job.stage.value, "error": job.error, "counts": job.counts.model_dump()}
+    if graph is not None:
+        out["components"] = [f"{c.repo}/{c.component}" for c in graph.components]
+        out["edges"] = [
+            f"{e.source} -> {e.target} [{e.kind.value}] {e.detail} ({e.runtime.value})" for e in graph.edges
+        ]
+        out["unresolved"] = [f"{e.source} -> ? [{e.kind.value}] {e.detail}" for e in graph.unresolved_calls]
+        out["shared_tables"] = graph.shared_tables
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="valxel-recover", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run a Recover job and print the system graph")
+    run.add_argument("repos", nargs="+", help="local git repos or https URLs; append @rev to pin a commit")
+    run.add_argument("--store", help="directory to keep extracts in, so re-runs skip unchanged units")
+    run.add_argument("--live", action="store_true", help="map through the LLM gateway instead of parser facts alone")
+    run.add_argument("--data-class", default="general")
+    run.add_argument("--runtime", help="JSON file of runtime facts (edges seen at runtime) to reconcile against")
+    run.add_argument("--workers", type=int, default=4)
+
+    serve = sub.add_parser("serve", help="serve the jobs API")
+    serve.add_argument("--store", required=True)
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8080)
+    serve.add_argument("--live", action="store_true")
+
+    mcp = sub.add_parser("mcp", help="serve the read-only MCP tools over stdio")
+    mcp.add_argument("--store", required=True)
+
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
+
+    if args.command == "run":
+        scope = []
+        for r in args.repos:
+            repo, _, rev = r.rpartition("@") if "@" in r and not r.startswith("git@") else (r, "", "")
+            scope.append(RepoScope(repo=repo or r, commit=rev or "HEAD"))
+        store = _store(args.store)
+        runtime = []
+        if args.runtime:
+            runtime = [RuntimeFact.model_validate(x) for x in json.loads(Path(args.runtime).read_text())]
+        job = new_job(scope, args.data_class)
+        Runner(store, _client(args.live, {"job": job.job_id}), workers=args.workers).run(job, runtime)
+        json.dump(_summary(store, job.job_id), sys.stdout, indent=1)
+        print()
+        return 0 if job.error is None else 1
+
+    if args.command == "serve":
+        import uvicorn
+
+        from .api import create_app
+
+        store = _store(args.store)
+        app = create_app(store, Runner(store, _client(args.live)))
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "mcp":
+        from .mcp_server import build_server
+
+        build_server(_store(args.store)).run()
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,101 @@
+# Valxel Recover
+
+Recover reads an existing estate's repositories and runtime, and records what each part does, with
+evidence for every claim. It is the first step of bringing a brownfield codebase into the Valxel
+agentic SDLC: repos it has recovered are at conformance level L0, and everything later (domains,
+the capability registry, cross-domain programs) builds on its record.
+
+It runs as its own service. The Valxel SDLC tool starts jobs through the jobs API and waits on them
+like it waits on CI; its agents ask questions through the MCP tools. See
+[ADR 0001](docs/adr/0001-recover-as-a-service.md).
+
+## What a job does
+
+| Stage | What happens | Model calls |
+| --- | --- | --- |
+| Discover | Inventory each repo at a commit: languages, build tools, CI, deploy targets, owners (CODEOWNERS, else commit authors by name), and components (Dockerfiles, Helm charts) | None |
+| Plan (C1) | Group source files into units by directory and a token budget; a cache key per unit from its blob hashes and the schema, prompt and parser versions | None |
+| Parse (C1) | Deterministic facts per file with tree-sitter and framework rules (table below), plus declared contracts: `.proto` services, OpenAPI paths, SQL migrations | None |
+| Map (C2) | One request per unit for a `UnitExtract`: responsibilities, endpoints, outbound calls, domain terms, config keys, decisions, risks, each with `path:line` evidence and a quote | One per unit, through the LLM gateway |
+| Validate (C3) | Schema; every quote must be within three lines of where it says; every route the parser found must be listed and every route listed must be in the code. Failures are retried with the errors, twice; then the unit is `needs_review` | Retries only |
+| Reduce and join (C4) | Units roll up into components; calls are matched to the component that serves them (gRPC by implemented service, HTTP by host or route template, topics producer to consumer); shared tables are flagged; runtime facts mark each edge confirmed, code-only or runtime-only | None |
+
+A re-run skips every unit whose code hasn't changed. Units left at `needs_review` are retried.
+
+### Languages and frameworks
+
+| Language | Found deterministically |
+| --- | --- |
+| Java | Spring MVC and WebFlux, JAX-RS, Spring Data and JPA entities, Kafka and JMS listeners, `KafkaTemplate`, Feign, RestTemplate and WebClient, gRPC servers and stubs, `@Value` keys |
+| TypeScript and JavaScript | Express, Fastify and Koa routers, NestJS controllers, axios, fetch, Angular `HttpClient`, gRPC services and clients, kafkajs, `process.env` |
+| Python | FastAPI, Flask and Django routes, SQLAlchemy and Django models, requests, httpx and aiohttp, gRPC servicers and stubs, Kafka, Celery tasks, `os.environ` |
+| Go | net/http, gorilla/mux, gin, echo and chi routes, gRPC servers and clients, net/http clients, `database/sql` and GORM tables, Kafka writers and readers, `os.Getenv` |
+| All | `.proto` services and methods, OpenAPI paths, `CREATE TABLE` in SQL migrations |
+
+Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
+service written in one shows up as an unresolved call, not a wrong edge.
+
+## Running it
+
+```sh
+pip install -e ".[service,live]"
+
+# Offline: parser facts only, no model. Useful for a first look and for estates whose data class
+# may not reach a model.
+valxel-recover run ../microservices-demo --store .recover
+
+# Through the LLM gateway (ss-llm-gateway), which holds provider keys and applies data-class rules.
+export VALXEL_LLM_GATEWAY_URL=https://llm-gateway.internal VALXEL_LLM_GATEWAY_API_KEY=...
+valxel-recover run https://github.com/acme/orders@v2.3.0 --live --store .recover
+
+# The jobs API and the MCP tools
+export VALXEL_RECOVER_API_KEY=... VALXEL_RECOVER_REPO_ROOT=/srv/repos
+valxel-recover serve --store /var/lib/recover --live
+valxel-recover mcp --store /var/lib/recover
+```
+
+On Google's Online Boutique, an offline run finds all 16 frontend routes, all 11 gRPC services and
+the call graph between them in well under a second.
+
+## Jobs API
+
+All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
+
+| Route | Does |
+| --- | --- |
+| `POST /v1/jobs` | Start a job: `{"scope": [{"repo": "<path or https URL>", "commit": "HEAD"}], "data_class": "general", "runtime": [...]}`. Returns 202 with the job |
+| `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `plan`, `map`, `reduce`, `done`, `failed`) and counts: units, cached, mapped, valid, needs review, model calls, tokens |
+| `GET /v1/jobs/{id}/inventory` | What Discover found per repo |
+| `GET /v1/jobs/{id}/extracts?status=needs_review` | Extracts, with their facts and validation errors; the adoption gate shows `needs_review` first |
+| `GET /v1/jobs/{id}/graph` | Components, edges with evidence and runtime status, shared tables, unresolved calls |
+| `GET /v1/query/capabilities?q=` | Components that already do something |
+| `GET /v1/query/consumers?of=` | Who calls a component, gRPC service, route or topic |
+| `GET /v1/query/impact?of=&depth=` | Who is affected by a change, by level, and shared tables |
+| `GET /v1/query/repos/{repo}/status` | Whether a repo is recovered (level L0) |
+
+Local repositories must be under `VALXEL_RECOVER_REPO_ROOT`; anything else must be an https URL,
+cloned shallow and blob-filtered.
+
+## MCP tools
+
+`find_capability`, `consumers_of`, `impact_of_change` and `repo_status`: the same answers as the
+query routes, all read-only. Agents use them before they design a change.
+
+## Data
+
+Extracts are derived from the customer's code, so the store lives inside the customer's own
+installation and Valxel holds none of it. Code reaches a model only through the LLM gateway, as the
+job's data class allows. Runtime facts are edges and rates, never payloads.
+
+## Not in this release
+
+- Batch submission through the LLM gateway's batch API (the requests are already batch-shaped).
+- A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files.
+- An LLM-written component summary and the overview document; the overview is a document phase in
+  the Valxel SDLC tool, with the adoption gate.
+- The observability MCP server that supplies runtime facts (its own repo in this organization).
+- Map and reduce evals in the tool's config gate.
+
+## License
+
+Business Source License 1.1, the same terms as the Valxel SDLC tool. See [LICENSE](LICENSE).

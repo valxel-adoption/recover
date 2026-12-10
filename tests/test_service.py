@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from valxel_recover import queries
+from valxel_recover.extract import StubClient
+from valxel_recover.jobs import Runner, new_job
+from valxel_recover.mcp_server import build_server
+from valxel_recover.models import RepoScope
+from valxel_recover.store import InMemoryStore
+
+KEY = "test-key"
+AUTH = {"Authorization": f"Bearer {KEY}"}
+
+
+@pytest.fixture
+def recovered(estate):
+    store = InMemoryStore()
+    job = new_job([RepoScope(repo=str(estate["orders"])), RepoScope(repo=str(estate["platform"]))])
+    Runner(store, StubClient()).run(job)
+    return store
+
+
+def test_queries(recovered):
+    hits = queries.find_capability(recovered, "orders POST")
+    assert hits[0]["component"] == "orders/orders"
+    assert hits[0]["matches"][0]["evidence"]["path"].endswith("OrderController.java")
+
+    consumers = queries.consumers_of(recovered, "PricingService")
+    assert consumers["providers"] == ["orders/orders"]
+    assert {c["consumer"] for c in consumers["consumers"]} == {"platform/gateway", "platform/billing"}
+
+    impact = queries.impact_of_change(recovered, "orders")
+    assert impact["affected_by_level"] == [["platform/billing", "platform/gateway"]]
+    assert impact["shared_tables"] == {"orders": ["orders/orders", "platform/gateway"]}
+
+    status = queries.repo_status(recovered, "orders")
+    assert status["recovered"] and status["units"] == 1 and status["needs_review"] == 0
+    assert queries.repo_status(recovered, "unknown") == {"repo": "unknown", "recovered": False}
+    with pytest.raises(queries.NotFound):
+        queries.consumers_of(recovered, "NoSuchService")
+
+
+def test_api_runs_jobs_and_answers_queries(estate, tmp_path):
+    from valxel_recover.api import create_app
+
+    store = InMemoryStore()
+    app = create_app(store, Runner(store, StubClient()), api_key=KEY, repo_root=tmp_path)
+    client = TestClient(app)
+
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/v1/jobs").status_code == 401
+    assert client.get("/v1/jobs", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    body = {"scope": [{"repo": str(estate["orders"])}, {"repo": str(estate["platform"])}]}
+    resp = client.post("/v1/jobs", json=body, headers=AUTH)
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    for _ in range(100):
+        job = client.get(f"/v1/jobs/{job_id}", headers=AUTH).json()
+        if job["stage"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert job["stage"] == "done", job
+
+    graph = client.get(f"/v1/jobs/{job_id}/graph", headers=AUTH).json()
+    assert len(graph["edges"]) == 4
+    assert client.get(f"/v1/jobs/{job_id}/extracts?status=needs_review", headers=AUTH).json() == []
+    assert len(client.get(f"/v1/jobs/{job_id}/inventory", headers=AUTH).json()) == 2
+    assert client.get("/v1/query/consumers", params={"of": "orders"}, headers=AUTH).status_code == 200
+    assert client.get("/v1/query/consumers", params={"of": "nothing"}, headers=AUTH).status_code == 404
+    assert client.get("/v1/query/repos/platform/status", headers=AUTH).json()["recovered"] is True
+
+
+def test_api_refuses_repos_outside_the_root(estate, tmp_path):
+    from valxel_recover.api import create_app
+
+    store = InMemoryStore()
+    app = create_app(store, Runner(store, StubClient()), api_key=KEY, repo_root=tmp_path / "elsewhere")
+    resp = TestClient(app).post("/v1/jobs", json={"scope": [{"repo": str(estate["orders"])}]}, headers=AUTH)
+    assert resp.status_code == 400 and "outside" in resp.json()["detail"]
+
+
+def test_api_without_a_key_refuses_everything(tmp_path, monkeypatch):
+    from valxel_recover.api import create_app
+
+    monkeypatch.delenv("VALXEL_RECOVER_API_KEY", raising=False)
+    store = InMemoryStore()
+    app = create_app(store, Runner(store, StubClient()), repo_root=tmp_path)
+    assert TestClient(app).get("/v1/jobs", headers=AUTH).status_code == 503
+
+
+def test_mcp_tools_are_read_only_and_answer(recovered):
+    server = build_server(recovered)
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert set(tools) == {"find_capability", "consumers_of", "impact_of_change", "repo_status"}
+    assert all(t.annotations and t.annotations.read_only_hint for t in tools.values())
+    result = asyncio.run(server.call_tool("consumers_of", {"target": "orders.created"}))
+    payload = json.loads(result.content[0].text)
+    assert payload["providers"] == ["orders/orders"]

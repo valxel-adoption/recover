@@ -1,0 +1,125 @@
+"""Reading a repo at a commit with plain git: no checkout, so the working tree never matters."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_REV = re.compile(r"^[A-Za-z0-9._/~^@{}-]{1,200}$")
+_HTTPS_REPO = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+?(\.git)?$")
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _git(repo: Path, *args: str, input: bytes | None = None) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.quotepath=off", *args],
+        input=input,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise GitError(f"git {args[0]} failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    return proc.stdout
+
+
+@dataclass(frozen=True)
+class TreeEntry:
+    path: str
+    blob_sha: str
+    size: int
+
+
+def resolve_commit(repo: Path, rev: str = "HEAD") -> str:
+    if not _REV.match(rev) or rev.startswith("-"):
+        raise GitError(f"not a revision: {rev!r}")
+    sha = _git(repo, "rev-parse", "--verify", f"{rev}^{{commit}}").decode().strip()
+    if not _SHA.match(sha):
+        raise GitError(f"unexpected rev-parse output for {rev!r}")
+    return sha
+
+
+def ls_tree(repo: Path, commit: str) -> list[TreeEntry]:
+    """Every blob at the commit, with its size. Submodules and symlinks are left out."""
+    out = _git(repo, "ls-tree", "-r", "-l", "-z", commit)
+    entries = []
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        mode, kind, sha, size = meta.split()
+        if kind != b"blob" or mode == b"120000":
+            continue
+        entries.append(TreeEntry(path.decode("utf-8", "replace"), sha.decode(), int(size)))
+    return entries
+
+
+class BlobReader:
+    """Reads many blobs through one `git cat-file --batch` process."""
+
+    def __init__(self, repo: Path):
+        self._proc = subprocess.Popen(
+            ["git", "-C", str(repo), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def read(self, sha: str) -> bytes:
+        if not _SHA.match(sha):
+            raise GitError(f"not a blob sha: {sha!r}")
+        assert self._proc.stdin and self._proc.stdout
+        self._proc.stdin.write(sha.encode() + b"\n")
+        self._proc.stdin.flush()
+        header = self._proc.stdout.readline().split()
+        if len(header) < 3 or header[1] != b"blob":
+            raise GitError(f"blob {sha} not found")
+        data = self._proc.stdout.read(int(header[2]))
+        self._proc.stdout.read(1)  # trailing newline
+        return data
+
+    def close(self) -> None:
+        if self._proc.stdin:
+            self._proc.stdin.close()
+        self._proc.wait(timeout=10)
+
+
+@contextmanager
+def blobs(repo: Path) -> Iterator[BlobReader]:
+    reader = BlobReader(repo)
+    try:
+        yield reader
+    finally:
+        reader.close()
+
+
+def top_authors(repo: Path, commit: str, limit: int = 3) -> list[str]:
+    """Most frequent commit authors by name (no emails), for repos without CODEOWNERS."""
+    try:
+        out = _git(repo, "shortlog", "-sn", "--no-merges", commit).decode("utf-8", "replace")
+    except GitError:
+        return []
+    names = [line.split("\t", 1)[1].strip() for line in out.splitlines() if "\t" in line]
+    return names[:limit]
+
+
+def clone(url: str, dest: Path, rev: str | None = None) -> Path:
+    """A shallow, blob-filtered clone of an https repo. Only https URLs are accepted."""
+    if not _HTTPS_REPO.match(url):
+        raise GitError("only https repository URLs are accepted")
+    args = ["git", "clone", "--quiet", "--filter=blob:none", "--depth", "1"]
+    if rev:
+        if not _REV.match(rev) or rev.startswith("-"):
+            raise GitError(f"not a revision: {rev!r}")
+        args += ["--branch", rev]
+    proc = subprocess.run([*args, "--", url, str(dest)], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise GitError(f"clone failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    return dest

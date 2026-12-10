@@ -1,0 +1,19 @@
+FROM python:3.12-slim
+
+# git reads repos at a commit; nothing else is needed at runtime.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 recover
+
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN pip install --no-cache-dir ".[service,live]"
+
+USER recover
+VOLUME ["/data"]
+EXPOSE 8080
+# VALXEL_RECOVER_API_KEY, VALXEL_LLM_GATEWAY_URL and VALXEL_LLM_GATEWAY_API_KEY come from the
+# deployment's secret store; VALXEL_RECOVER_REPO_ROOT if local repositories are mounted.
+ENTRYPOINT ["valxel-recover", "serve", "--host", "0.0.0.0", "--port", "8080", "--store", "/data", "--live"]
