@@ -256,7 +256,17 @@ class RepoSnapshot(BaseModel):
     recovered_at: datetime = Field(default_factory=utcnow)
     units: int = 0
     needs_review: int = 0
+    owners: list[str] = []  # CODEOWNERS, else most frequent committers
+    test_files: dict[str, int] = {}  # component -> test files under its root
+    declared: DeclaredContracts = Field(default_factory=lambda: DeclaredContracts())
     summaries: list[ComponentSummary] = []
+
+
+class DeclaredContracts(BaseModel):
+    """Interfaces the repo declares in contract files (OpenAPI, .proto), as opposed to ones found in code."""
+
+    routes: list[str] = []  # "METHOD /path"
+    grpc: list[str] = []  # service names
 
 
 # --- Jobs ----------------------------------------------------------------------------------------
@@ -299,3 +309,6 @@ class Job(BaseModel):
     error: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+RepoSnapshot.model_rebuild()

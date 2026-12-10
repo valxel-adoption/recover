@@ -38,7 +38,15 @@ def _key(name: str) -> str:
 
 def component_for(unit: Unit, components: list[Component]) -> Component | None:
     """The component whose root is the longest prefix of the unit's directory."""
-    directory = unit.unit_id.split("#", 1)[0]
+    return _component_for_dir(unit.unit_id.split("#", 1)[0], components)
+
+
+def component_for_path(path: str, components: list[Component]) -> Component | None:
+    """The component a file belongs to."""
+    return _component_for_dir(posixpath.dirname(path) or ".", components)
+
+
+def _component_for_dir(directory: str, components: list[Component]) -> Component | None:
     best: Component | None = None
     for c in components:
         root = "" if c.root in (".", "") else c.root.rstrip("/") + "/"
@@ -96,13 +104,34 @@ def _host_component(target: str, by_key: dict[str, str]) -> str | None:
         return None
     if not host:
         return None
-    hk = _key(host.split(".", 1)[0])
+    return component_named(host.split(".", 1)[0], by_key)
+
+
+def component_named(name: str, by_key: dict[str, str]) -> str | None:
+    """The component a service name refers to: exactly, or as the end of a longer module name.
+    None when no single one matches."""
+    hk = _key(name)
     if not hk:
         return None
     if hk in by_key:
         return by_key[hk]
     matches = {v for k, v in by_key.items() if k.endswith(hk) or (len(k) >= 4 and hk.endswith(k))}
     return matches.pop() if len(matches) == 1 else None
+
+
+def resolve_runtime(summaries: list[ComponentSummary], facts: Iterable[RuntimeFact]) -> list[RuntimeFact]:
+    """Runtime facts name components the way observability does (a service.name such as
+    "cartservice"); map each end to a recovered component. Facts with an end that matches none, or
+    more than one, are left out until a later recovery makes them unambiguous."""
+    idents = {f"{s.repo}/{s.component}" for s in summaries}
+    by_key = {_key(s.component): f"{s.repo}/{s.component}" for s in summaries}
+    out = []
+    for f in facts:
+        src = f.source if f.source in idents else component_named(f.source, by_key)
+        dst = f.target if f.target in idents else component_named(f.target, by_key)
+        if src and dst and src != dst:
+            out.append(f.model_copy(update={"source": src, "target": dst}))
+    return out
 
 
 def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ()) -> SystemGraph:

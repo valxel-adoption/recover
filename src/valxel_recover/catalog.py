@@ -1,0 +1,248 @@
+"""Draft the domain catalog from the estate graph.
+
+The estate graph records what the code does; the catalog adds what people decide: which domain a
+component belongs to, what it is for, which of its interfaces are public, its data class and SLOs.
+This module drafts both files a domain owner reviews:
+
+- the domain map entry (`domains/<id>.yaml` in estate-governance): the domain's repos, components,
+  and the domains it depends on or serves;
+- the domain catalog (`catalog.yaml` in the domain's governance repo): one entry per component, with
+  the facts Recover found and empty fields for the decisions only an owner can make.
+
+Domains come from the organization a repo sits in (one organization per domain), with an optional
+enterprise prefix stripped and explicit overrides for repos that don't follow the layout. A redraft
+keeps everything an owner wrote. An approved entry stays approved while its interfaces, calls and
+tables are unchanged; when they change it becomes `changed`, with the differences listed, until an
+owner approves it again."""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlsplit
+
+from .models import ComponentSummary, EdgeKind, RepoSnapshot, SystemGraph
+from .reduce import _route_matches
+from .store import Store
+
+UNASSIGNED = "unassigned"
+# Fields only an owner fills or changes; a redraft never overwrites them.
+OWNER_FIELDS = ("status", "approved_by", "summary", "data_class", "slo", "notes")
+
+
+def domain_of(repo: str, prefix: str = "", overrides: dict[str, str] | None = None) -> str:
+    """ "acme-payments/ledger" -> "payments" with prefix "acme-"; a local repo with no organization
+    is unassigned unless an override names its domain."""
+    if overrides and repo in overrides:
+        return overrides[repo]
+    if "/" not in repo:
+        return UNASSIGNED
+    org = repo.split("/", 1)[0]
+    return org[len(prefix) :] if prefix and org.startswith(prefix) and len(org) > len(prefix) else org
+
+
+def _ident(s: ComponentSummary) -> str:
+    return f"{s.repo}/{s.component}"
+
+
+def _ev(ev: Any) -> str:
+    return f"{ev.path}:{ev.line}"
+
+
+def _call_path(detail: str) -> tuple[str | None, str]:
+    method, _, target = detail.partition(" ")
+    if "://" in target:
+        target = urlsplit(target).path or "/"
+    return (None if method == "ANY" else method), target
+
+
+def _provides(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: dict[str, str]) -> list[dict]:
+    me = _ident(s)
+    incoming = [e for e in graph.edges if e.target == me]
+    declared_routes = set(snap.declared.routes)
+    declared_grpc = set(snap.declared.grpc)
+    items = []
+
+    def visibility(consumers: list[str]) -> str:
+        if not consumers:
+            return "no_known_consumer"
+        return "public" if any(domain[c] != domain[me] for c in consumers) else "internal"
+
+    for r in s.provides_routes:
+        consumers = sorted(
+            {
+                e.source
+                for e in incoming
+                if e.kind == EdgeKind.HTTP
+                and _route_matches(r.path, _call_path(e.detail)[1])
+                and _call_path(e.detail)[0] in (None, r.method)
+            }
+        )
+        name = f"{r.method} {r.path}"
+        declared = name in declared_routes or any(_route_matches(d.split(" ", 1)[1], r.path) for d in declared_routes)
+        items.append(_iface("http", name, declared, consumers, visibility(consumers), r.evidence))
+    for g in s.provides_grpc:
+        consumers = sorted({e.source for e in incoming if e.kind == EdgeKind.GRPC and e.detail == g.service})
+        items.append(
+            _iface("grpc", g.service, g.service in declared_grpc, consumers, visibility(consumers), g.evidence)
+        )
+    for t in s.produces:
+        consumers = sorted(
+            {e.target for e in graph.edges if e.source == me and e.kind == EdgeKind.TOPIC and e.detail == t.name}
+        )
+        # Topic contracts (AsyncAPI, schema registry) aren't read yet, so a topic is never "declared".
+        items.append(_iface("topic", t.name, False, consumers, visibility(consumers), t.evidence))
+    seen, out = set(), []
+    for i in items:
+        if (i["kind"], i["name"]) not in seen:
+            seen.add((i["kind"], i["name"]))
+            out.append(i)
+    return out
+
+
+def _iface(kind: str, name: str, declared: bool, consumers: list[str], visibility: str, ev: Any) -> dict:
+    return {
+        "kind": kind,
+        "name": name,
+        "declared": declared,
+        "visibility": visibility,
+        "consumers": consumers,
+        "evidence": _ev(ev),
+    }
+
+
+def _entry(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: dict[str, str]) -> dict:
+    me = _ident(s)
+    consumes = [
+        {
+            "kind": e.kind.value,
+            "name": e.detail,
+            "provider": e.target,
+            "provider_domain": domain.get(e.target or "", UNASSIGNED),
+            "runtime": e.runtime.value,
+        }
+        for e in graph.edges
+        if e.source == me and e.kind != EdgeKind.TOPIC
+    ] + [
+        {
+            "kind": "topic",
+            "name": e.detail,
+            "provider": e.source,
+            "provider_domain": domain.get(e.source, UNASSIGNED),
+            "runtime": e.runtime.value,
+        }
+        for e in graph.edges
+        if e.target == me and e.kind == EdgeKind.TOPIC
+    ]
+    tables = sorted({t.table for t in s.tables})
+    return {
+        "id": me,
+        "status": "draft",
+        "approved_by": None,
+        "summary": None,
+        "data_class": None,
+        "slo": None,
+        "owners": list(snap.owners),
+        "commit": snap.commit,
+        "responsibilities": [{"text": c.text, "evidence": _ev(c.evidence[0])} for c in s.responsibilities][:20],
+        "domain_terms": s.domain_terms[:10],
+        "provides": _provides(s, snap, graph, domain),
+        "consumes": sorted(consumes, key=lambda c: (c["kind"], c["name"])),
+        "tables": [{"name": t, "shared_with": [c for c in graph.shared_tables.get(t, []) if c != me]} for t in tables],
+    }
+
+
+def _fingerprint(entry: dict) -> set[str]:
+    return (
+        {f"provides {i['kind']} {i['name']}" for i in entry.get("provides", [])}
+        | {f"consumes {c['kind']} {c['name']} from {c['provider']}" for c in entry.get("consumes", [])}
+        | {f"table {t['name']}" for t in entry.get("tables", [])}
+    )
+
+
+def _merge(new: dict, old: dict) -> dict:
+    merged = dict(new)
+    for f in OWNER_FIELDS:
+        if old.get(f) is not None:
+            merged[f] = old[f]
+    if old.get("owners"):
+        merged["owners"] = old["owners"]
+    for k, v in old.items():  # fields an owner added that this module doesn't know about
+        if k not in merged:
+            merged[k] = v
+    added = sorted(_fingerprint(new) - _fingerprint(old))
+    removed = sorted(_fingerprint(old) - _fingerprint(new))
+    merged.pop("changes", None)
+    if added or removed:
+        if old.get("status") in ("approved", "changed"):
+            merged["status"] = "changed"
+        merged["changes"] = [f"+ {a}" for a in added] + [f"- {r}" for r in removed]
+    return merged
+
+
+def draft(
+    store: Store,
+    *,
+    prefix: str = "",
+    overrides: dict[str, str] | None = None,
+    existing: dict[str, dict] | None = None,
+) -> dict[str, Any]:
+    """Draft every domain's map entry and catalog. `existing` holds catalogs already in the
+    governance repos, by domain id, so a redraft keeps owners' work."""
+    from .queries import estate_graph
+
+    graph = estate_graph(store)
+    snaps = {s.repo: s for s in store.snapshots()}
+    domain = {_ident(c): domain_of(c.repo, prefix, overrides) for c in graph.components}
+
+    domains: dict[str, dict] = {}
+    catalogs: dict[str, dict] = {}
+    for c in graph.components:
+        d = domain[_ident(c)]
+        snap = snaps[c.repo]
+        dm = domains.setdefault(
+            d,
+            {
+                "id": d,
+                "organization": c.repo.split("/", 1)[0] if "/" in c.repo else None,
+                "repos": {},
+                "components": [],
+                "depends_on": {},
+                "used_by": {},
+            },
+        )
+        dm["repos"][c.repo] = snap.commit
+        dm["components"].append(_ident(c))
+        catalogs.setdefault(
+            d, {"domain": d, "built_from": graph.built_at.isoformat() if graph.built_at else None, "components": []}
+        )
+        catalogs[d]["components"].append(_entry(c, snap, graph, domain))
+
+    for e in graph.edges:
+        if e.target is None:
+            continue
+        # A dependency runs from the caller to the provider; for a topic, from consumer to producer.
+        caller, provider = (e.target, e.source) if e.kind == EdgeKind.TOPIC else (e.source, e.target)
+        src, dst = domain.get(caller), domain.get(provider)
+        if src and dst and src != dst:
+            domains[src]["depends_on"][dst] = domains[src]["depends_on"].get(dst, 0) + 1
+            domains[dst]["used_by"][src] = domains[dst]["used_by"].get(src, 0) + 1
+
+    for d, cat in catalogs.items():
+        old = {e["id"]: e for e in ((existing or {}).get(d) or {}).get("components", [])}
+        merged = [_merge(e, old[e["id"]]) if e["id"] in old else e for e in cat["components"]]
+        for gone_id, gone in old.items():
+            if gone_id not in {e["id"] for e in merged}:
+                merged.append({**gone, "status": "removed", "changes": ["- no longer in the estate graph"]})
+        cat["components"] = merged
+        cat["summary"] = {
+            status: sum(1 for e in merged if e["status"] == status)
+            for status in ("draft", "changed", "approved", "removed")
+            if any(e["status"] == status for e in merged)
+        }
+
+    for dm in domains.values():
+        dm["repos"] = [{"repo": r, "commit": c} for r, c in sorted(dm["repos"].items())]
+        dm["components"] = sorted(dm["components"])
+        dm["depends_on"] = dict(sorted(dm["depends_on"].items()))
+        dm["used_by"] = dict(sorted(dm["used_by"].items()))
+    return {"domains": dict(sorted(domains.items())), "catalogs": dict(sorted(catalogs.items()))}

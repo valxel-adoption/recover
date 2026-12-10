@@ -79,6 +79,15 @@ def test_api_runs_jobs_and_answers_queries(estate, tmp_path):
     assert client.get("/v1/query/consumers", params={"of": "nothing"}, headers=AUTH).status_code == 404
     assert client.get("/v1/query/repos/platform/status", headers=AUTH).json()["recovered"] is True
 
+    draft = client.post(
+        "/v1/estate/catalog/draft", json={"overrides": {"orders": "orders", "platform": "platform"}}, headers=AUTH
+    ).json()
+    assert set(draft["catalogs"]) == {"orders", "platform"}
+    ready = client.post("/v1/readiness", json={"repo": "orders", "head": "0" * 40}, headers=AUTH).json()
+    assert ready["ready"] is False and ready["checks"][0]["status"] == "fail"
+    bad = client.post("/v1/readiness", json={"repo": "orders", "components": ["nope"]}, headers=AUTH)
+    assert bad.status_code == 404
+
     fact = {
         "source": "platform/gateway",
         "target": "orders/orders",
@@ -130,7 +139,14 @@ def test_api_without_a_key_refuses_everything(tmp_path, monkeypatch):
 def test_mcp_tools_are_read_only_and_answer(recovered):
     server = build_server(recovered)
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert set(tools) == {"find_capability", "consumers_of", "impact_of_change", "estate_coverage", "repo_status"}
+    assert set(tools) == {
+        "find_capability",
+        "consumers_of",
+        "impact_of_change",
+        "estate_coverage",
+        "readiness_check",
+        "repo_status",
+    }
     assert all(t.annotations and t.annotations.read_only_hint for t in tools.values())
     result = asyncio.run(server.call_tool("consumers_of", {"target": "orders.created"}))
     payload = json.loads(result.content[0].text)

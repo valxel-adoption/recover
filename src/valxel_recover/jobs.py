@@ -26,6 +26,7 @@ from .extract import ExtractionClient, MapRequest
 from .gitutil import blobs, clone, ls_tree, resolve_commit
 from .inventory import inventory
 from .models import (
+    DeclaredContracts,
     ExtractRecord,
     ExtractStatus,
     Job,
@@ -40,8 +41,8 @@ from .models import (
     utcnow,
 )
 from .parsers import contract_facts, facts_for, is_contract_file
-from .planner import DEFAULT_TOKEN_BUDGET, plan_units
-from .reduce import join, summarize
+from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_test_path, plan_units
+from .reduce import component_for_path, join, resolve_runtime, summarize
 from .store import Store
 from .validate import validate
 
@@ -140,8 +141,7 @@ class Runner:
             summaries = [s for snap in self.store.snapshots() for s in snap.summaries]
             # Runtime facts about components not in the estate yet are kept, and apply once both
             # ends have been recovered.
-            known = {f"{s.repo}/{s.component}" for s in summaries}
-            graph = join(summaries, [f for f in self.store.runtime() if f.source in known and f.target in known])
+            graph = join(summaries, resolve_runtime(summaries, self.store.runtime()))
             graph.built_at = utcnow()
             self.store.save_estate(graph)
             return graph
@@ -227,6 +227,12 @@ class Runner:
                 data_class=job.data_class,
                 units=len(units),
                 needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
+                owners=inv.owners,
+                test_files=_test_files(entries, inv),
+                declared=DeclaredContracts(
+                    routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
+                    grpc=sorted({g.service for g in contracts.grpc_services}),
+                ),
                 summaries=summarize(name, units, records, inv.components),
             )
         )
@@ -273,6 +279,16 @@ class Runner:
             data_class=job.data_class,
         )
         return record, (calls, tokens_in, tokens_out)
+
+
+def _test_files(entries, inv: RepoInventory) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for e in entries:
+        if is_test_path(e.path) and Path(e.path).suffix in SOURCE_EXTENSIONS:
+            comp = component_for_path(e.path, inv.components)
+            name = comp.name if comp else inv.repo
+            counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 def _repo_facts(inv: RepoInventory, contracts: UnitFacts) -> list[str]:

@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import queries
+from . import queries, readiness
 from .store import Store
 
 
@@ -52,6 +52,14 @@ def build_server(store: Store) -> Any:
         internal ones (a repo not recovered yet, or code Recover cannot read) and third-party hosts.
         Check it before trusting that a capability or a consumer does not exist."""
         return answer(queries.coverage)
+
+    @mcp.tool(annotations=read_only)
+    def readiness_check(repo: str, components: list[str] | None = None) -> str:
+        """Whether a legacy repo is ready for the tool to change it: recovered at its head, edges seen
+        at runtime, tests and declared contracts in place. The catalog and deployment-adapter checks
+        need inputs the jobs API takes, so here they report needs_input. Failed checks come with
+        the task that fixes them."""
+        return answer(lambda st, r: readiness.readiness(st, r, components=components), repo)
 
     @mcp.tool(annotations=read_only)
     def repo_status(repo: str) -> str:

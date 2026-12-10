@@ -18,7 +18,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import __version__, queries
+from . import __version__, catalog, queries, readiness
 from .jobs import Runner, new_job
 from .models import ExtractStatus, Job, RepoScope, RuntimeFact
 from .store import Store
@@ -31,6 +31,20 @@ class JobRequest(BaseModel):
 
 
 RuntimeFacts = Annotated[list[RuntimeFact], Field(max_length=10_000)]
+
+
+class DraftRequest(BaseModel):
+    prefix: str = ""  # enterprise prefix stripped from organization names ("acme-")
+    overrides: dict[str, str] = {}  # repo -> domain, for repos outside the one-organization-per-domain layout
+    existing: dict[str, dict[str, Any]] = {}  # domain -> its current catalog.yaml, so owners' work is kept
+
+
+class ReadinessRequest(BaseModel):
+    repo: str
+    components: list[str] | None = None  # default: every component in the repo
+    head: str | None = None  # head of the default branch; read from the repo when omitted
+    catalog: list[dict[str, Any]] | None = None  # the domain catalog's component entries
+    adapter: dict[str, Any] | None = None  # {"name": ..., "capabilities": {"change_set_envs": bool, ...}}
 
 
 def _check_repo(scope: RepoScope, root: Path | None) -> None:
@@ -112,6 +126,22 @@ def create_app(store: Store, runner: Runner, *, api_key: str | None = None, repo
     def forget_repo(repo: str) -> None:
         if not runner.forget(repo):
             raise HTTPException(404, f"{repo} is not in the estate")
+
+    @app.post("/v1/estate/catalog/draft", dependencies=[Depends(auth)])
+    def draft_catalog(req: DraftRequest) -> dict[str, Any]:
+        return found(catalog.draft, store, prefix=req.prefix, overrides=req.overrides, existing=req.existing)
+
+    @app.post("/v1/readiness", dependencies=[Depends(auth)])
+    def check_readiness(req: ReadinessRequest) -> dict[str, Any]:
+        return found(
+            readiness.readiness,
+            store,
+            req.repo,
+            components=req.components,
+            head=req.head,
+            catalog=req.catalog,
+            adapter=req.adapter,
+        )
 
     @app.get("/v1/query/capabilities", dependencies=[Depends(auth)])
     def capabilities(q: str = Query(min_length=1, max_length=200)) -> list[dict[str, Any]]:

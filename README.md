@@ -53,6 +53,39 @@ old one is forgotten.
 Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
 service written in one shows up as an unresolved call, not a wrong edge.
 
+## Catalog drafts and the readiness check
+
+The estate graph records what the code does. The domain catalog adds what people decide, and
+Recover drafts it for them:
+
+- **Domain map** (`domains/<id>.yaml`, for `estate-governance`): each domain's repos at their
+  commits, its components, and the domains it depends on or serves. Domains come from the
+  organization a repo sits in (`--prefix acme-` turns `acme-payments` into `payments`); an
+  overrides file places repos that don't follow that layout.
+- **Domain catalog** (`catalogs/<id>.yaml`, for the domain's `governance` repo): one entry per
+  component, with its owners, responsibilities, the interfaces it provides (declared in a contract
+  or not; public, internal or with no known consumer), what it consumes, and its tables. Summary,
+  data class and SLO are left for the owners. Entries start as `draft`.
+
+A redraft (`--existing`) keeps everything owners wrote. An approved entry stays approved while its
+interfaces, calls and tables are unchanged; when they change it becomes `changed`, listing the
+differences, until an owner approves it again. Components gone from the graph become `removed`.
+
+Before the tool takes a feature that changes a legacy repo, it asks for a readiness report.
+Each check passes, warns, fails or needs input, and a failed check names the task that fixes it,
+which becomes the feature's first task:
+
+| Check | Passes when |
+| --- | --- |
+| `recovered_and_fresh` | The repo's snapshot is at the head of its default branch |
+| `catalogued` | Every touched component has an approved catalog entry (the caller passes the catalog) |
+| `edges_seen_at_runtime` | Runtime facts cover every edge of the touched components; runtime-only and code-only edges are listed |
+| `safety_net` | Each touched component has tests, and every interface others use has an OpenAPI or .proto contract |
+| `deployment_adapter` | An adapter is registered (the caller passes it); missing capabilities list the fallback the tool uses |
+
+Runtime facts can name services the way observability does (`cartservice`); Recover maps each
+name to a component, exactly or by suffix, and holds back facts it can't place until it can.
+
 ## Running it
 
 ```sh
@@ -69,6 +102,10 @@ valxel-recover run https://github.com/acme/orders@v2.3.0 --live --store .recover
 # What the estate graph covers so far, and taking a retired repo out
 valxel-recover estate --store .recover
 valxel-recover estate --store .recover --forget acme/old-billing
+
+# Draft domain maps and catalogs; check a repo before feature work
+valxel-recover catalog --store .recover --out drafts --prefix acme- --existing governance-checkouts
+valxel-recover ready acme-orders/api --store .recover --catalog catalog.yaml --adapter adapter.yaml
 
 # The jobs API and the MCP tools
 export VALXEL_RECOVER_API_KEY=... VALXEL_RECOVER_REPO_ROOT=/srv/repos
@@ -93,6 +130,8 @@ All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
 | `GET /v1/estate/coverage` | Repos in the graph and their commits; unresolved calls inside the estate (waiting on a repo not recovered yet, or code Recover can't read) and third-party hosts |
 | `POST /v1/estate/runtime` | Add runtime facts and rejoin; facts about components not recovered yet are kept until they are |
 | `DELETE /v1/estate/repos/{repo}` | Take a retired repo out of the estate and rejoin |
+| `POST /v1/estate/catalog/draft` | Draft every domain's map entry and catalog: `{"prefix", "overrides", "existing"}` |
+| `POST /v1/readiness` | The readiness report: `{"repo", "components"?, "head"?, "catalog"?, "adapter"?}` |
 | `GET /v1/query/capabilities?q=` | Components that already do something |
 | `GET /v1/query/consumers?of=` | Who calls a component, gRPC service, route or topic |
 | `GET /v1/query/impact?of=&depth=` | Who is affected by a change, by level, and shared tables |
@@ -103,8 +142,8 @@ cloned shallow and blob-filtered.
 
 ## MCP tools
 
-`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage` and `repo_status`: the
-same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
+`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage`, `readiness_check` and
+`repo_status`: the same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
 
 ## Data
 
@@ -119,7 +158,6 @@ job's data class allows. Runtime facts are edges and rates, never payloads.
   instance. More than one instance needs Postgres and a shared job queue.
 - An LLM-written component summary and the overview document; the overview is a document phase in
   the Valxel SDLC tool, with the adoption gate.
-- The observability MCP server that supplies runtime facts (its own repo in this organization).
 - Map and reduce evals in the tool's config gate.
 
 ## License
