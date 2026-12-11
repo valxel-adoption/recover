@@ -12,4 +12,4 @@ __version__ = "0.1.0"
 # extracts made under an older version are redone rather than trusted.
 SCHEMA_VERSION = "1"
 PROMPT_VERSION = "1"
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"

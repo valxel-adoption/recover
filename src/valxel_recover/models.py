@@ -41,8 +41,10 @@ class GrpcService(BaseModel):
 class Client(BaseModel):
     """An outbound call this code makes."""
 
-    kind: Literal["http", "grpc", "feign"]
-    target: str  # URL template, host, gRPC service or Feign client name
+    kind: Literal["http", "grpc", "feign", "ejb", "soap"]
+    # URL template (may start with ${config.key}), host, gRPC service, Feign client name, EJB name or
+    # JNDI name, SOAP service name or endpoint URL
+    target: str
     method: str | None = None
     evidence: Evidence
 
@@ -50,8 +52,103 @@ class Client(BaseModel):
 class Topic(BaseModel):
     name: str
     direction: Literal["produce", "consume"]
-    system: str = "kafka"  # kafka, jms, celery, ...
+    system: str = "kafka"  # kafka, jms, ibm-mq, activemq, amqp, celery, ...
     evidence: Evidence
+
+
+class EjbBean(BaseModel):
+    """An Enterprise JavaBean this code provides, from annotations or ejb-jar.xml."""
+
+    name: str
+    kind: Literal["stateless", "stateful", "singleton", "message-driven", "entity", "session"]
+    interfaces: list[str] = []  # remote, local, home and business interfaces (simple names)
+    jndi: list[str] = []
+    implementation: str | None = None  # the bean class, when a descriptor names it
+    evidence: Evidence
+
+
+class SoapService(BaseModel):
+    """A SOAP web service this code provides (JAX-WS, CXF, Axis, sun-jaxws.xml)."""
+
+    name: str
+    port: str | None = None
+    interface: str | None = None
+    address: str | None = None  # path the service is published at, when declared
+    operations: list[str] = []
+    evidence: Evidence
+
+
+class SdkUse(BaseModel):
+    """A vendor SDK or protocol library that talks to a system outside the estate."""
+
+    system: str  # "aws-s3", "stripe", "ibm-mq", "smtp", ...
+    kind: Literal["sdk", "messaging", "mail", "file", "directory", "database"]
+    evidence: Evidence
+
+
+class ConfigEndpoint(BaseModel):
+    """A connection a config file or deployment descriptor declares. Only the parts needed to name
+    the system are kept: never credentials, query strings or the raw value."""
+
+    key: str
+    kind: Literal["http", "soap", "database", "messaging", "mail", "file", "directory", "ejb"]
+    system: str | None = None  # oracle, postgresql, ibm-mq, activemq, kafka, ...
+    scheme: str | None = None
+    host: str
+    port: int | None = None
+    name: str | None = None  # database, service or queue manager
+    path: str | None = None  # for HTTP and SOAP endpoints
+    profile: str | None = None  # Spring profile or environment the file belongs to
+    evidence: Evidence
+
+    def url(self) -> str:
+        port = f":{self.port}" if self.port else ""
+        return f"{self.scheme or 'http'}://{self.host}{port}{self.path or ''}"
+
+
+class ConfigValue(BaseModel):
+    """A base URL or path a config file gives a key, when it names no host: "/api", a context path.
+    Absolute URLs are ConfigEndpoints."""
+
+    key: str
+    value: str
+    evidence: Evidence
+
+
+class Rewrite(BaseModel):
+    """A proxy rule: requests under `prefix` go to `host` (when it names one), with the prefix
+    stripped, replaced, or `strip` leading segments removed. From dev-server proxies, nginx, and
+    Spring Cloud Gateway routes."""
+
+    prefix: str
+    host: str | None = None
+    replacement: str | None = None  # what the prefix becomes; None keeps it
+    strip: int = 0  # leading path segments removed (StripPrefix)
+    evidence: Evidence
+
+    def apply(self, path: str) -> str | None:
+        base = self.prefix.rstrip("*").rstrip("/") or "/"
+        if not (path == base or path.startswith(base.rstrip("/") + "/") or base == "/"):
+            return None
+        if self.strip:
+            parts = [p for p in path.split("/") if p]
+            return "/" + "/".join(parts[self.strip :])
+        if self.replacement is not None:
+            rest = path[len(base.rstrip("/")) :] if base != "/" else path
+            return ("/" + self.replacement.strip("/") + "/" + rest.lstrip("/")).replace("//", "/").rstrip("/") or "/"
+        return path
+
+
+class Exposure(BaseModel):
+    """How a component is reached from outside: an ingress or route, an EAR context root, or
+    traffic seen entering it at runtime."""
+
+    via: Literal["ingress", "route", "context-root", "runtime"]
+    service: str | None = None  # the name the manifest routes to; matched to a component
+    component: str | None = None  # "repo/component", once matched
+    host: str | None = None
+    paths: list[str] = []
+    evidence: Evidence | None = None
 
 
 class Entity(BaseModel):
@@ -74,6 +171,13 @@ class UnitFacts(BaseModel):
     topics: list[Topic] = []
     entities: list[Entity] = []
     config_keys: list[ConfigKey] = []
+    ejbs: list[EjbBean] = []
+    soap_services: list[SoapService] = []
+    sdk_uses: list[SdkUse] = []
+    config_endpoints: list[ConfigEndpoint] = []
+    exposures: list[Exposure] = []
+    config_values: list[ConfigValue] = []
+    rewrites: list[Rewrite] = []
 
     def extend(self, other: UnitFacts) -> None:
         for name in UnitFacts.model_fields:
@@ -117,13 +221,26 @@ class RepoInventory(BaseModel):
     components: list[Component] = []
 
 
+class ArtifactRef(BaseModel):
+    """A dependency on another module by its published name: "com.acme:policy-common" (Maven),
+    "@acme/ui" (npm), "github.com/acme/lib" (Go), "acme-core" (Python), "repo::lib:core" (Gradle)."""
+
+    artifact: str
+    evidence: Evidence
+
+
 class Component(BaseModel):
-    """Something that deploys on its own: a Dockerfile, a chart or a build target."""
+    """Something that builds on its own: a Dockerfile, a chart, a build module or a Bazel binary.
+    Its role says whether it deploys (a service or a frontend) or is a library others build in."""
 
     repo: str
     name: str
     root: str  # directory the component builds from
-    kind: Literal["dockerfile", "chart", "build"]
+    kind: Literal["dockerfile", "chart", "build", "bazel"]
+    role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
+    artifacts: list[str] = []  # names other modules depend on it by
+    depends_on: list[ArtifactRef] = []  # other modules it builds against (matched to components in the join)
+    owners: list[str] = []  # CODEOWNERS rules that cover its directory
     evidence: Evidence
 
 
@@ -199,13 +316,53 @@ class ComponentSummary(BaseModel):
     calls: list[Client] = []
     tables: list[Entity] = []
     domain_terms: list[str] = []
+    provides_ejb: list[EjbBean] = []
+    provides_soap: list[SoapService] = []
+    sdk_uses: list[SdkUse] = []
+    config_endpoints: list[ConfigEndpoint] = []
+    exposures: list[Exposure] = []
+    config_values: list[ConfigValue] = []
+    rewrites: list[Rewrite] = []
+    root: str = "."
+    role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
+    artifacts: list[str] = []
+    depends_on: list[ArtifactRef] = []
+    owners: list[str] = []
+
+    def context_path(self) -> str:
+        """The prefix the component's server puts before every route (server.servlet.context-path)."""
+        for v in self.config_values:
+            if v.key == "context-path":
+                return "/" + v.value.strip("/") if v.value.strip("/") else ""
+        return ""
 
 
 class EdgeKind(StrEnum):
     HTTP = "http"
     GRPC = "grpc"
-    TOPIC = "topic"
+    TOPIC = "topic"  # any message destination inside the estate: Kafka topics, JMS and MQ queues
     TABLE = "table"
+    MODULE = "module"  # builds against another module of the estate (a shared library)
+    EJB = "ejb"
+    SOAP = "soap"
+    DATABASE = "database"
+    MESSAGING = "messaging"  # a broker or queue manager outside the estate
+    MAIL = "mail"
+    FILE = "file"  # SFTP, FTP, file drops
+    DIRECTORY = "directory"  # LDAP
+    SDK = "sdk"  # a vendor SDK: cloud services, payment processors, SaaS
+
+
+class ExternalSystem(BaseModel):
+    """Something the estate talks to that isn't one of its recovered components: a third-party API,
+    a shared database, a queue manager, a mail or file server, a vendor SDK's service."""
+
+    id: str  # "external:<kind>:<label>", e.g. external:http:api.stripe.com, external:database:oracle@db01/ledger
+    kind: EdgeKind
+    label: str
+    sources: list[str] = []  # code, config, sdk, runtime
+    evidence: list[Evidence] = []
+    possibly: str | None = None  # a recovered component whose name the host starts with
 
 
 class RuntimeStatus(StrEnum):
@@ -241,6 +398,38 @@ class SystemGraph(BaseModel):
     edges: list[Edge]
     shared_tables: dict[str, list[str]] = {}  # table -> components that touch it
     unresolved_calls: list[Edge] = []
+    externals: list[ExternalSystem] = []
+    exposures: list[Exposure] = []
+    built_at: datetime | None = None
+
+
+class RepoSnapshot(BaseModel):
+    """What the estate knows about one repo: its latest recovery. The estate graph is the join of
+    every repo's latest snapshot, so a batch recovered later links to batches recovered earlier."""
+
+    repo: str  # the repo's name in the estate: "owner/name" for https URLs, the directory name otherwise
+    source: str  # the URL or resolved path it was recovered from
+    commit: str
+    job_id: str
+    data_class: str = "general"
+    recovered_at: datetime = Field(default_factory=utcnow)
+    units: int = 0
+    needs_review: int = 0
+    owners: list[str] = []  # CODEOWNERS, else most frequent committers
+    components_discovered: list[str] = []  # every component in the repo, recovered or not yet
+    component_commits: dict[str, str] = {}  # component -> commit its summary was recovered at
+    component_trees: dict[str, str] = {}  # component -> git tree of its directory at that commit
+    test_files: dict[str, int] = {}  # component -> test files under its root
+    declared: DeclaredContracts = Field(default_factory=lambda: DeclaredContracts())
+    summaries: list[ComponentSummary] = []
+
+
+class DeclaredContracts(BaseModel):
+    """Interfaces the repo declares in contract files (OpenAPI, .proto), as opposed to ones found in code."""
+
+    routes: list[str] = []  # "METHOD /path"
+    grpc: list[str] = []  # service names
+    soap: list[str] = []  # WSDL service names
 
 
 # --- Jobs ----------------------------------------------------------------------------------------
@@ -249,6 +438,9 @@ class SystemGraph(BaseModel):
 class RepoScope(BaseModel):
     repo: str  # local path or clone URL
     commit: str = "HEAD"
+    # Only recover components under these paths (globs, from the repo root: "services/payments/**").
+    # Empty means the whole repo. Components outside the scope keep what an earlier run found.
+    paths: list[str] = []
 
 
 class JobStage(StrEnum):
@@ -277,8 +469,12 @@ class Job(BaseModel):
     scope: list[RepoScope]
     data_class: str = "general"
     stage: JobStage = JobStage.QUEUED
+    repos: dict[str, JobStage] = {}  # each repo's own stage; repos in a job run in parallel
     round: int = 0
     counts: JobCounts = Field(default_factory=JobCounts)
     error: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+RepoSnapshot.model_rebuild()

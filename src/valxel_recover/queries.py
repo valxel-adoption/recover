@@ -1,14 +1,14 @@
 """Questions agents and people ask of a recovered estate. The jobs API and the MCP tools both answer
 through these functions, so a console view and an agent's tool call never disagree.
 
-Answers come from the latest finished job unless a job id is given, and every answer carries the
-evidence it rests on."""
+Answers come from the estate graph, the join of every repo's latest recovery, and every answer
+carries the evidence it rests on."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .models import ComponentSummary, ExtractStatus, Job, JobStage, SystemGraph
+from .models import ComponentSummary, SystemGraph
 from .store import Store
 
 
@@ -16,17 +16,11 @@ class NotFound(LookupError):
     pass
 
 
-def latest_graph(store: Store, job_id: str | None = None) -> tuple[Job, SystemGraph]:
-    if job_id:
-        job = store.get_job(job_id)
-        graph = store.get_graph(job_id) if job else None
-        if job is None or graph is None:
-            raise NotFound(f"no finished job {job_id}")
-        return job, graph
-    for job in store.list_jobs():
-        if job.stage == JobStage.DONE and (graph := store.get_graph(job.job_id)) is not None:
-            return job, graph
-    raise NotFound("no finished Recover job yet")
+def estate_graph(store: Store) -> SystemGraph:
+    graph = store.get_estate()
+    if graph is None:
+        raise NotFound("nothing in the estate has been recovered yet")
+    return graph
 
 
 def _ident(s: ComponentSummary) -> str:
@@ -37,13 +31,13 @@ def _ev(ev: Any) -> dict[str, Any]:
     return {"path": ev.path, "line": ev.line, "quote": ev.quote}
 
 
-def find_capability(store: Store, query: str, job_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+def find_capability(store: Store, query: str, limit: int = 20) -> list[dict[str, Any]]:
     """Components whose routes, gRPC services, topics, tables, domain terms or recorded
     responsibilities mention the query (all words must match)."""
     words = [w for w in query.lower().split() if w]
     if not words:
         return []
-    _, graph = latest_graph(store, job_id)
+    graph = estate_graph(store)
     hits = []
     for s in graph.components:
         found: list[dict[str, Any]] = []
@@ -65,11 +59,15 @@ def find_capability(store: Store, query: str, job_id: str | None = None, limit: 
 
 
 def _resolve(graph: SystemGraph, target: str) -> set[str]:
-    """Components a name refers to: a component, a gRPC service, a route or a topic."""
+    """Components a name refers to: a component, a gRPC service, an EJB, a SOAP service, a route or a
+    topic. An external system (its id or label, such as "api.stripe.com") refers to itself."""
     t = target.strip()
     idents = {_ident(s) for s in graph.components}
     if t in idents:
         return {t}
+    ext = {x.id for x in graph.externals if t in (x.id, x.label)}
+    if ext:
+        return ext
     by_name = {s.component.lower(): _ident(s) for s in graph.components}
     if t.lower() in by_name:
         return {by_name[t.lower()]}
@@ -77,13 +75,15 @@ def _resolve(graph: SystemGraph, target: str) -> set[str]:
     for s in graph.components:
         if any(g.service == t for g in s.provides_grpc) or any(p.name == t for p in s.produces):
             found.add(_ident(s))
+        if any(b.name == t or t in b.interfaces for b in s.provides_ejb) or any(w.name == t for w in s.provides_soap):
+            found.add(_ident(s))
         if any(f"{r.method} {r.path}" == t or r.path == t for r in s.provides_routes):
             found.add(_ident(s))
     return found
 
 
-def consumers_of(store: Store, target: str, job_id: str | None = None) -> dict[str, Any]:
-    _, graph = latest_graph(store, job_id)
+def consumers_of(store: Store, target: str) -> dict[str, Any]:
+    graph = estate_graph(store)
     providers = _resolve(graph, target)
     if not providers:
         raise NotFound(f"nothing in the estate matches {target!r}")
@@ -104,10 +104,10 @@ def consumers_of(store: Store, target: str, job_id: str | None = None) -> dict[s
     }
 
 
-def impact_of_change(store: Store, target: str, depth: int = 2, job_id: str | None = None) -> dict[str, Any]:
+def impact_of_change(store: Store, target: str, depth: int = 2) -> dict[str, Any]:
     """Who is affected if a component (or the service, route or topic it provides) changes:
     direct consumers, their consumers up to `depth`, and components sharing its tables."""
-    _, graph = latest_graph(store, job_id)
+    graph = estate_graph(store)
     start = _resolve(graph, target)
     if not start:
         raise NotFound(f"nothing in the estate matches {target!r}")
@@ -127,19 +127,109 @@ def impact_of_change(store: Store, target: str, depth: int = 2, job_id: str | No
 
 def repo_status(store: Store, repo: str) -> dict[str, Any]:
     """Whether a repo has been recovered: the base of conformance level L0."""
-    for job in store.list_jobs():
-        invs = {i.repo: i for i in store.inventories(job.job_id)}
-        if repo not in invs:
-            continue
-        records = [r for r in store.extracts_for(job.job_id) if r.repo == repo]
-        needs_review = sum(1 for r in records if r.status == ExtractStatus.NEEDS_REVIEW)
-        return {
-            "repo": repo,
-            "recovered": job.stage == JobStage.DONE,
-            "job_id": job.job_id,
-            "stage": job.stage.value,
-            "commit": invs[repo].commit,
-            "units": len(records),
-            "needs_review": needs_review,
-        }
-    return {"repo": repo, "recovered": False}
+    snap = store.get_snapshot(repo)
+    if snap is None:
+        return {"repo": repo, "recovered": False}
+    return {
+        "repo": repo,
+        "recovered": True,
+        "job_id": snap.job_id,
+        "commit": snap.commit,
+        "recovered_at": snap.recovered_at.isoformat(),
+        "components": [c.component for c in snap.summaries],
+        "units": snap.units,
+        "needs_review": snap.needs_review,
+    }
+
+
+def external_systems(store: Store, target: str | None = None) -> dict[str, Any]:
+    """The systems outside the estate and who uses them. With a target: a component's external
+    dependencies, or the users of one external system (by id or label, e.g. "api.stripe.com")."""
+    graph = estate_graph(store)
+    to_ext = [e for e in graph.edges if e.target and e.target.startswith("external:")]
+
+    def users(node_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "component": e.source,
+                "kind": e.kind.value,
+                "detail": e.detail,
+                "runtime": e.runtime.value,
+                "evidence": [_ev(v) for v in e.evidence],
+            }
+            for e in to_ext
+            if e.target == node_id
+        ]
+
+    nodes = {x.id: x for x in graph.externals}
+    if target:
+        idents = {_ident(s) for s in graph.components}
+        comps = {target} if target in idents else {i for i in idents if i.endswith("/" + target)}
+        if comps:
+            return {
+                "components": sorted(comps),
+                "external": [
+                    {
+                        "id": e.target,
+                        "kind": e.kind.value,
+                        "detail": e.detail,
+                        "runtime": e.runtime.value,
+                        "evidence": [_ev(v) for v in e.evidence],
+                    }
+                    for e in to_ext
+                    if e.source in comps
+                ],
+            }
+        matches = [x for x in graph.externals if target in (x.id, x.label) or target.lower() in x.label]
+        if not matches:
+            raise NotFound(f"no component or external system matches {target!r}")
+        return {"systems": [{**_node(x), "users": users(x.id)} for x in matches]}
+    return {"systems": [{**_node(x), "users": sorted({u["component"] for u in users(x.id)})} for x in nodes.values()]}
+
+
+def _node(x: Any) -> dict[str, Any]:
+    out = {"id": x.id, "kind": x.kind.value, "label": x.label, "sources": x.sources}
+    if x.possibly:
+        out["possibly_component"] = x.possibly
+    return out
+
+
+def coverage(store: Store) -> dict[str, Any]:
+    """What the estate graph covers so far: the repos recovered, the calls it cannot place yet (a
+    later batch may resolve them), the external systems it found and what is reachable from outside."""
+    graph = estate_graph(store)
+    users: dict[str, set[str]] = {}
+    for e in graph.edges:
+        if e.target and e.target.startswith("external:"):
+            users.setdefault(e.target, set()).add(e.source)
+    return {
+        "built_at": graph.built_at.isoformat() if graph.built_at else None,
+        "repos": [
+            {
+                "repo": s.repo,
+                "commit": s.commit,
+                "job_id": s.job_id,
+                "recovered_at": s.recovered_at.isoformat(),
+                "components": len(s.summaries),
+                "components_discovered": len(s.components_discovered) or len(s.summaries),
+                "not_recovered_yet": sorted(set(s.components_discovered) - {c.component for c in s.summaries}),
+                "needs_review": s.needs_review,
+            }
+            for s in store.snapshots()
+        ],
+        "components": len(graph.components),
+        "edges": len(graph.edges),
+        "unresolved_internal": [
+            {
+                "caller": c.source,
+                "kind": c.kind.value,
+                "detail": c.detail,
+                "evidence": _ev(c.evidence[0]) if c.evidence else None,
+            }
+            for c in graph.unresolved_calls
+        ],
+        "external_systems": [{**_node(x), "users": sorted(users.get(x.id, ()))} for x in graph.externals],
+        "exposed": [
+            {"component": x.component, "via": x.via, "host": x.host, "paths": x.paths} for x in graph.exposures
+        ],
+    }

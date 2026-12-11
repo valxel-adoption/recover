@@ -1,4 +1,7 @@
-"""Where Recover keeps jobs, extracts and graphs.
+"""Where Recover keeps jobs, extracts, repo snapshots and the estate graph.
+
+There is one graph per estate, not one per job: each repo keeps its latest snapshot, and the estate
+graph is rebuilt from all of them whenever a repo is recovered, forgotten or runtime facts arrive.
 
 `InMemoryStore` serves tests and one-off runs; `FileStore` keeps the same records as JSON files in a
 directory, so a local re-run reuses every extract whose code hasn't changed. A Postgres store with
@@ -13,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import Protocol
 
-from .models import ExtractRecord, ExtractStatus, Job, RepoInventory, SystemGraph
+from .models import ExtractRecord, ExtractStatus, Job, RepoInventory, RepoSnapshot, RuntimeFact, SystemGraph
 
 
 class Store(Protocol):
@@ -26,8 +29,18 @@ class Store(Protocol):
     def link_extracts(self, job_id: str, cache_keys: list[str]) -> None: ...
     def save_inventory(self, job_id: str, inv: RepoInventory) -> None: ...
     def inventories(self, job_id: str) -> list[RepoInventory]: ...
-    def save_graph(self, job_id: str, graph: SystemGraph) -> None: ...
-    def get_graph(self, job_id: str) -> SystemGraph | None: ...
+    def put_snapshot(self, snap: RepoSnapshot) -> None: ...
+    def get_snapshot(self, repo: str) -> RepoSnapshot | None: ...
+    def snapshots(self) -> list[RepoSnapshot]: ...
+    def delete_snapshot(self, repo: str) -> bool: ...
+    def add_runtime(self, facts: list[RuntimeFact]) -> None: ...
+    def runtime(self) -> list[RuntimeFact]: ...
+    def save_estate(self, graph: SystemGraph) -> None: ...
+    def get_estate(self) -> SystemGraph | None: ...
+
+
+def _runtime_key(f: RuntimeFact) -> str:
+    return f"{f.source}|{f.target}|{f.kind.value}|{f.detail}"
 
 
 class InMemoryStore:
@@ -37,7 +50,9 @@ class InMemoryStore:
         self.extracts: dict[str, ExtractRecord] = {}
         self.job_extracts: dict[str, list[str]] = {}
         self.invs: dict[str, list[RepoInventory]] = {}
-        self.graphs: dict[str, SystemGraph] = {}
+        self.snaps: dict[str, RepoSnapshot] = {}
+        self.runtime_facts: dict[str, RuntimeFact] = {}
+        self.estate: SystemGraph | None = None
 
     def save_job(self, job: Job) -> None:
         with self._lock:
@@ -85,13 +100,39 @@ class InMemoryStore:
         with self._lock:
             return list(self.invs.get(job_id, []))
 
-    def save_graph(self, job_id: str, graph: SystemGraph) -> None:
+    def put_snapshot(self, snap: RepoSnapshot) -> None:
         with self._lock:
-            self.graphs[job_id] = graph
+            self.snaps[snap.repo] = snap
 
-    def get_graph(self, job_id: str) -> SystemGraph | None:
+    def get_snapshot(self, repo: str) -> RepoSnapshot | None:
         with self._lock:
-            return self.graphs.get(job_id)
+            return self.snaps.get(repo)
+
+    def snapshots(self) -> list[RepoSnapshot]:
+        with self._lock:
+            return [self.snaps[k] for k in sorted(self.snaps)]
+
+    def delete_snapshot(self, repo: str) -> bool:
+        with self._lock:
+            return self.snaps.pop(repo, None) is not None
+
+    def add_runtime(self, facts: list[RuntimeFact]) -> None:
+        """Newer facts about the same edge replace older ones."""
+        with self._lock:
+            for f in facts:
+                self.runtime_facts[_runtime_key(f)] = f
+
+    def runtime(self) -> list[RuntimeFact]:
+        with self._lock:
+            return list(self.runtime_facts.values())
+
+    def save_estate(self, graph: SystemGraph) -> None:
+        with self._lock:
+            self.estate = graph
+
+    def get_estate(self) -> SystemGraph | None:
+        with self._lock:
+            return self.estate
 
 
 class FileStore(InMemoryStore):
@@ -120,42 +161,68 @@ class FileStore(InMemoryStore):
         self.job_extracts = read("job_extracts") or {}
         for job_id, invs in (read("inventories") or {}).items():
             self.invs[job_id] = [RepoInventory.model_validate(i) for i in invs]
-        for job_id, g in (read("graphs") or {}).items():
-            self.graphs[job_id] = SystemGraph.model_validate(g)
+        for s in read("snapshots") or []:
+            snap = RepoSnapshot.model_validate(s)
+            self.snaps[snap.repo] = snap
+        for f in read("runtime") or []:
+            fact = RuntimeFact.model_validate(f)
+            self.runtime_facts[_runtime_key(fact)] = fact
+        if (g := read("estate")) is not None:
+            self.estate = SystemGraph.model_validate(g)
 
-    def _flush(self) -> None:
-        def write(name: str, data: object) -> None:
+    def _flush(self, *names: str) -> None:
+        """Write only the files whose records changed."""
+        data = {
+            "jobs": lambda: [j.model_dump(mode="json") for j in self.jobs.values()],
+            "extracts": lambda: [r.model_dump(mode="json") for r in self.extracts.values()],
+            "job_extracts": lambda: self.job_extracts,
+            "inventories": lambda: {k: [i.model_dump(mode="json") for i in v] for k, v in self.invs.items()},
+            "snapshots": lambda: [s.model_dump(mode="json") for s in self.snaps.values()],
+            "runtime": lambda: [f.model_dump(mode="json") for f in self.runtime_facts.values()],
+            "estate": lambda: self.estate.model_dump(mode="json") if self.estate else None,
+        }
+        for name in names:
             tmp = self._path(name).with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, default=str))
+            tmp.write_text(json.dumps(data[name](), default=str))
             tmp.replace(self._path(name))
-
-        write("jobs", [j.model_dump(mode="json") for j in self.jobs.values()])
-        write("extracts", [r.model_dump(mode="json") for r in self.extracts.values()])
-        write("job_extracts", self.job_extracts)
-        write("inventories", {k: [i.model_dump(mode="json") for i in v] for k, v in self.invs.items()})
-        write("graphs", {k: g.model_dump(mode="json") for k, g in self.graphs.items()})
 
     def save_job(self, job: Job) -> None:
         with self._lock:
             super().save_job(job)
-            self._flush()
+            self._flush("jobs")
 
     def put_extract(self, record: ExtractRecord) -> None:
         with self._lock:
             super().put_extract(record)
-            self._flush()
+            self._flush("extracts")
 
     def link_extracts(self, job_id: str, cache_keys: list[str]) -> None:
         with self._lock:
             super().link_extracts(job_id, cache_keys)
-            self._flush()
+            self._flush("job_extracts")
 
     def save_inventory(self, job_id: str, inv: RepoInventory) -> None:
         with self._lock:
             super().save_inventory(job_id, inv)
-            self._flush()
+            self._flush("inventories")
 
-    def save_graph(self, job_id: str, graph: SystemGraph) -> None:
+    def put_snapshot(self, snap: RepoSnapshot) -> None:
         with self._lock:
-            super().save_graph(job_id, graph)
-            self._flush()
+            super().put_snapshot(snap)
+            self._flush("snapshots")
+
+    def delete_snapshot(self, repo: str) -> bool:
+        with self._lock:
+            removed = super().delete_snapshot(repo)
+            self._flush("snapshots")
+            return removed
+
+    def add_runtime(self, facts: list[RuntimeFact]) -> None:
+        with self._lock:
+            super().add_runtime(facts)
+            self._flush("runtime")
+
+    def save_estate(self, graph: SystemGraph) -> None:
+        with self._lock:
+            super().save_estate(graph)
+            self._flush("estate")

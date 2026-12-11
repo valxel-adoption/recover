@@ -17,6 +17,7 @@ dependencies = [
   "tree-sitter-python>=0.23",
   "tree-sitter-go>=0.23",
   "pyyaml>=6.0",
+  "defusedxml>=0.7",  # descriptors and config in customer repos are untrusted XML
 ]
 
 [project.optional-dependencies]

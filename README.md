@@ -22,6 +22,24 @@ like it waits on CI; its agents ask questions through the MCP tools. See
 
 A re-run skips every unit whose code hasn't changed. Units left at `needs_review` are retried.
 
+### One graph per estate
+
+A job doesn't build a graph of its own. Each repo it recovers replaces that repo's snapshot, and
+the estate graph is rebuilt from the latest snapshot of every repo recovered so far. So an estate
+can be recovered in batches (20 repos this week, 20 next week) and still end up with one graph: a
+call from batch 1 into a repo in batch 3 stays unresolved until batch 3 finishes, then resolves
+with no new model calls. `GET /v1/estate/coverage` shows which repos are in and which calls are
+still waiting. See [ADR 0002](docs/adr/0002-one-graph-per-estate.md).
+
+The repos in a job run in parallel (three at a time by default), and every model call from every
+repo and job takes a slot from one shared cap (16 by default), so the LLM gateway sees a steady load
+however the estate is batched. A repo that fails doesn't stop the others; the job ends `failed`
+and names it.
+
+Repos are named by owner and name when cloned (`acme-payments/api`), so two domains' `api` repos
+stay apart. Recovering a different repo under a name the estate already has is refused until the
+old one is forgotten.
+
 ### Languages and frameworks
 
 | Language | Found deterministically |
@@ -35,6 +53,89 @@ A re-run skips every unit whose code hasn't changed. Units left at `needs_review
 Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
 service written in one shows up as an unresolved call, not a wrong edge.
 
+### J2EE, SOA and config
+
+| What | Providers from | Callers from |
+| --- | --- | --- |
+| EJB | `@Stateless`/`@Stateful`/`@Singleton`/`@MessageDriven`, EJB 2.x bean classes, `ejb-jar.xml`, WebLogic and JBoss descriptors (JNDI names) | `@EJB`, `ejb-ref`/`ejb-local-ref`, JNDI lookups |
+| SOAP | `@WebService`, `sun-jaxws.xml`, CXF `jaxws:endpoint`, Camel `cxf:` consumers | generated stubs (`getXPort()`, `@WebServiceClient`), `@WebServiceRef`, `Service.create`, `BindingProvider` addresses, Spring-WS, CXF `jaxws:client`, `JaxWsPortProxyFactoryBean`, Axis locators, Mule `ws:consumer-config` |
+| Queues | MDB destinations, `@JmsListener`, `@RabbitListener`, listener containers, Camel and Mule consumers | `JmsTemplate`, `@Resource` queues, `createQueue`, IBM MQ `accessQueue`, Rabbit templates, Camel and Mule producers |
+| HTTP | servlet mappings (`web.xml`), Camel and Mule listeners | RMI, HTTP invoker and Hessian proxies; URLs built from `@Value("${key}")` fields resolve through config |
+
+Config and descriptors name the systems a component connects to: Spring `application`/`bootstrap`
+YAML and properties (by profile; dev, local and test profiles skipped), other `.properties`, `.env`
+templates, Helm values, Kubernetes ConfigMaps and container env, `web.xml` env entries, Spring XML
+bean properties, Tomcat `server.xml`/`context.xml`, JBoss datasources, WebLogic JDBC modules, and
+WSDL addresses. Each value is reduced to scheme, host, port and database or service name;
+credentials, query strings and options are never stored, and evidence quotes the key, not the
+value. Secret files, test resources and build-tool wrappers aren't read.
+
+### Monorepos
+
+A repo can hold many components: the modules of a Maven or Gradle build, npm, pnpm or yarn
+workspace packages, Nx projects, Bazel binaries, and anything with a Dockerfile or chart. Each gets
+a role (service, frontend, library or test) and owners from the CODEOWNERS rules for its directory.
+Libraries are linked to the modules that build them in (`module` edges, by Maven coordinates, Gradle
+project paths, package names, Go module paths, Python project names or Bazel labels, across the
+whole estate), so a change to a shared library shows its impact.
+
+A large repo can be recovered in batches: give a job `paths` (`services/payments/**`) and only those
+components are mapped; the rest keep what earlier runs found, and coverage lists what's left.
+Freshness is per component: readiness compares the component's directory, not the repo's commit.
+
+Frontend calls are followed to their backend: base URLs from Angular environments and public
+bundler variables (`VITE_`, `REACT_APP_`, `NEXT_PUBLIC_`, ...), the frontend's dev proxy or nginx
+rewrites, backend context paths, and Spring Cloud Gateway, Zuul, Ingress and Route prefixes.
+Gateways and proxies get edges to the services they forward to. See
+[ADR 0004](docs/adr/0004-monorepos.md).
+
+### External systems and exposure
+
+Whatever a component reaches outside the estate becomes a node, `external:<kind>:<label>`, with
+evidence: third-party HTTP and SOAP hosts, databases (`oracle@db01.corp/ledger`), brokers and
+queue managers, mail, file and directory servers, app servers (`t3://`, `iiop://`, RMI), and vendor
+SDKs found from imports (AWS, GCP, Azure, Stripe, Braintree, PayPal, Adyen, Twilio, SendGrid,
+Salesforce, IBM MQ, TIBCO EMS, CICS, IBM i, mail, SFTP, LDAP). Ingress, OpenShift Routes, Helm
+ingress values, EAR context roots and runtime entry points record which components are reached
+from outside. Runtime facts confirm external edges too. See
+[ADR 0003](docs/adr/0003-legacy-estates-and-external-systems.md).
+
+## Catalog drafts and the readiness check
+
+The estate graph records what the code does. The domain catalog adds what people decide, and
+Recover drafts it for them:
+
+- **Domain map** (`domains/<id>.yaml`, for `estate-governance`): each domain's repos at their
+  commits, its components, and the domains it depends on or serves. Domains come from the
+  organization a repo sits in (`--prefix acme-` turns `acme-payments` into `payments`); an
+  overrides file places repos that don't follow that layout.
+- **Domain catalog** (`catalogs/<id>.yaml`, for the domain's `governance` repo): one entry per
+  component, with its owners, responsibilities, the interfaces it provides (HTTP, gRPC, EJB, SOAP,
+  topics; declared in a contract or not; public, internal or with no known consumer), what it
+  consumes, its tables, its external dependencies (each with a `test_double` for owners to set),
+  and how it is exposed. Summary,
+  data class and SLO are left for the owners. Entries start as `draft`.
+
+A redraft (`--existing`) keeps everything owners wrote. An approved entry stays approved while its
+interfaces, calls and tables are unchanged; when they change it becomes `changed`, listing the
+differences, until an owner approves it again. Components gone from the graph become `removed`.
+
+Before the tool takes a feature that changes a legacy repo, it asks for a readiness report.
+Each check passes, warns, fails or needs input, and a failed check names the task that fixes it,
+which becomes the feature's first task:
+
+| Check | Passes when |
+| --- | --- |
+| `recovered_and_fresh` | The repo's snapshot is at the head of its default branch |
+| `catalogued` | Every touched component has an approved catalog entry (the caller passes the catalog) |
+| `edges_seen_at_runtime` | Runtime facts cover every edge of the touched components; runtime-only and code-only edges are listed |
+| `safety_net` | Each touched component has tests, and every interface others use has an OpenAPI or .proto contract |
+| `deployment_adapter` | An adapter is registered (the caller passes it); missing capabilities list the fallback the tool uses |
+| `external_systems` | Every external system a touched component reaches has a `test_double` (sandbox, stub or contract) in the catalog; external exposure is listed |
+
+Runtime facts can name services the way observability does (`cartservice`); Recover maps each
+name to a component, exactly or by suffix, and holds back facts it can't place until it can.
+
 ## Running it
 
 ```sh
@@ -47,6 +148,18 @@ valxel-recover run ../microservices-demo --store .recover
 # Through the LLM gateway (ss-llm-gateway), which holds provider keys and applies data-class rules.
 export VALXEL_LLM_GATEWAY_URL=https://llm-gateway.internal VALXEL_LLM_GATEWAY_API_KEY=...
 valxel-recover run https://github.com/acme/orders@v2.3.0 --live --store .recover
+
+# Part of a monorepo: only these components are mapped; the rest keep earlier results
+valxel-recover run https://github.com/acme/platform --live --store .recover --path 'services/payments/**' --path web
+
+# What the estate graph covers so far, and taking a retired repo out
+valxel-recover estate --store .recover
+valxel-recover estate --store .recover --forget acme/old-billing
+
+# Draft domain maps and catalogs; check a repo before feature work
+valxel-recover catalog --store .recover --out drafts --prefix acme- --existing governance-checkouts
+valxel-recover catalog --store .recover --out drafts --domains-from-owners   # a monorepo: domains by CODEOWNERS team
+valxel-recover ready acme-orders/api --store .recover --catalog catalog.yaml --adapter adapter.yaml
 
 # The jobs API and the MCP tools
 export VALXEL_RECOVER_API_KEY=... VALXEL_RECOVER_REPO_ROOT=/srv/repos
@@ -64,10 +177,16 @@ All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
 | Route | Does |
 | --- | --- |
 | `POST /v1/jobs` | Start a job: `{"scope": [{"repo": "<path or https URL>", "commit": "HEAD"}], "data_class": "general", "runtime": [...]}`. Returns 202 with the job |
-| `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `plan`, `map`, `reduce`, `done`, `failed`) and counts: units, cached, mapped, valid, needs review, model calls, tokens |
+| `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `reduce`, `done`, `failed`), each repo's own stage (`discover`, `plan`, `map`, `reduce`, `done`, `failed`), and counts: units, cached, mapped, valid, needs review, model calls, tokens |
 | `GET /v1/jobs/{id}/inventory` | What Discover found per repo |
 | `GET /v1/jobs/{id}/extracts?status=needs_review` | Extracts, with their facts and validation errors; the adoption gate shows `needs_review` first |
-| `GET /v1/jobs/{id}/graph` | Components, edges with evidence and runtime status, shared tables, unresolved calls |
+| `GET /v1/estate/graph` | The estate graph: components, edges with evidence and runtime status, shared tables, unresolved calls |
+| `GET /v1/estate/coverage` | Repos in the graph and their commits; unresolved calls inside the estate (waiting on a repo not recovered yet, or code Recover can't read) and third-party hosts |
+| `POST /v1/estate/runtime` | Add runtime facts and rejoin; facts about components not recovered yet are kept until they are |
+| `DELETE /v1/estate/repos/{repo}` | Take a retired repo out of the estate and rejoin |
+| `POST /v1/estate/catalog/draft` | Draft every domain's map entry and catalog: `{"prefix", "overrides", "existing"}` |
+| `POST /v1/readiness` | The readiness report: `{"repo", "components"?, "head"?, "catalog"?, "adapter"?}` |
+| `GET /v1/query/external?of=` | External systems and their users; with a component, its external dependencies; with a system, its users |
 | `GET /v1/query/capabilities?q=` | Components that already do something |
 | `GET /v1/query/consumers?of=` | Who calls a component, gRPC service, route or topic |
 | `GET /v1/query/impact?of=&depth=` | Who is affected by a change, by level, and shared tables |
@@ -78,8 +197,8 @@ cloned shallow and blob-filtered.
 
 ## MCP tools
 
-`find_capability`, `consumers_of`, `impact_of_change` and `repo_status`: the same answers as the
-query routes, all read-only. Agents use them before they design a change.
+`find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage`, `external_systems`,
+`readiness_check` and `repo_status`: the same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
 
 ## Data
 
@@ -90,10 +209,10 @@ job's data class allows. Runtime facts are edges and rates, never payloads.
 ## Not in this release
 
 - Batch submission through the LLM gateway's batch API (the requests are already batch-shaped).
-- A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files.
+- A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files, for one
+  instance. More than one instance needs Postgres and a shared job queue.
 - An LLM-written component summary and the overview document; the overview is a document phase in
   the Valxel SDLC tool, with the adoption gate.
-- The observability MCP server that supplies runtime facts (its own repo in this organization).
 - Map and reduce evals in the tool's config gate.
 
 ## License

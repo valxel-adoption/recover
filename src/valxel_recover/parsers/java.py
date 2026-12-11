@@ -1,5 +1,9 @@
-"""Java: Spring MVC and WebFlux, JAX-RS, Spring Data and JPA, Kafka and JMS listeners, Feign,
-RestTemplate and WebClient, gRPC servers and stubs, and @Value config keys."""
+"""Java: Spring MVC and WebFlux, JAX-RS, Spring Data and JPA, Kafka, JMS and Rabbit listeners, Feign,
+RestTemplate and WebClient, gRPC servers and stubs, @Value config keys, and the J2EE and SOA
+estate: EJB 2.x and 3.x beans, @EJB injection and JNDI lookups, JAX-WS services and clients
+(generated stubs, Service.create, BindingProvider addresses, Spring-WS, Axis locators), JMS and
+IBM MQ queues, and Apache Camel routes. A URL built from a field bound with @Value("${key}") keeps
+the key ("${key}/path"), so the join can resolve it from the repo's config."""
 
 from __future__ import annotations
 
@@ -7,8 +11,9 @@ import re
 
 import tree_sitter as ts
 
-from ..models import Client, ConfigKey, Entity, GrpcService, Route, Topic, UnitFacts
+from ..models import Client, ConfigKey, EjbBean, Entity, GrpcService, Route, SoapService, Topic, UnitFacts
 from .base import evidence, looks_like_url, parse, text, unquote, walk
+from .endpoints import camel
 
 SPRING_MAPPINGS = {
     "GetMapping": "GET",
@@ -51,6 +56,8 @@ def _values(node: ts.Node, normalize: bool = True) -> list[str]:
         return out
     if node.type in ("field_access", "identifier"):
         return [text(node).rsplit(".", 1)[-1]]
+    if node.type == "class_literal":
+        return [text(node).removesuffix(".class").rsplit(".", 1)[-1]]
     return []
 
 
@@ -92,10 +99,15 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
     if body is None:
         return
     feign = anns.get("FeignClient")
+    feign_url = None
     if feign is not None:
         args = annotation_args(feign)
-        name = (args.get("name") or args.get("value") or args.get("url") or ["unknown"])[0]
-        facts.clients.append(Client(kind="feign", target=name, evidence=evidence(path, feign)))
+        url = (annotation_args(feign, normalize=False).get("url") or [None])[0]
+        if url:  # a fixed URL, often from config: calls go there, not through discovery
+            feign_url = url.rstrip("/")
+        else:
+            name = (args.get("name") or args.get("value") or ["unknown"])[0]
+            facts.clients.append(Client(kind="feign", target=name, evidence=evidence(path, feign)))
     bases = [""]
     if "RequestMapping" in anns:
         bases = _paths(annotation_args(anns["RequestMapping"]))
@@ -116,8 +128,9 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
                     for m in methods:
                         route_path = _join(base, sub)
                         if feign is not None:
+                            target = f"{feign_url}{route_path}" if feign_url else route_path
                             facts.clients.append(
-                                Client(kind="http", target=route_path, method=m, evidence=evidence(path, manns[name]))
+                                Client(kind="http", target=target, method=m, evidence=evidence(path, manns[name]))
                             )
                         else:
                             facts.routes.append(
@@ -172,9 +185,150 @@ def _grpc_server(path: str, cls: ts.Node, facts: UnitFacts) -> None:
         facts.grpc_services.append(GrpcService(service=m.group(1), methods=methods, evidence=evidence(path, cls)))
 
 
+_EJB_KINDS = {
+    "Stateless": "stateless",
+    "Stateful": "stateful",
+    "Singleton": "singleton",
+    "MessageDriven": "message-driven",
+}
+_EJB2 = {"SessionBean": "session", "EntityBean": "entity", "MessageDrivenBean": "message-driven"}
+_NOT_BUSINESS = {"SessionBean", "EntityBean", "MessageDrivenBean", "MessageListener", "Serializable", "TimedObject"}
+_DESTINATION = re.compile(r'propertyName\s*=\s*"destination(?:Lookup)?"\s*,\s*propertyValue\s*=\s*"([^"]+)"')
+
+
+def _interfaces(cls: ts.Node) -> list[str]:
+    node = cls.child_by_field_name("interfaces")
+    if node is None:
+        return []
+    names = re.findall(r"[A-Za-z_][\w.]*", re.sub(r"<[^>]*>", "", text(node).replace("implements", " ")))
+    return [n.rsplit(".", 1)[-1] for n in names]
+
+
+def _ejb(path: str, cls: ts.Node, facts: UnitFacts) -> None:
+    if cls.type != "class_declaration":
+        return
+    anns = annotations(cls)
+    name = text(cls.child_by_field_name("name"))
+    implemented = _interfaces(cls)
+    marker = next((a for a in _EJB_KINDS if a in anns), None)
+    kind = _EJB_KINDS[marker] if marker else next((_EJB2[i] for i in implemented if i in _EJB2), None)
+    if kind is None:
+        return
+    interfaces = [i for i in implemented if i not in _NOT_BUSINESS]
+    jndi: list[str] = []
+    bean_name = name
+    if marker:
+        args = annotation_args(anns[marker], normalize=False)
+        bean_name = (args.get("name") or [name])[0]
+        jndi += args.get("mappedName", []) + args.get("lookup", [])
+    for a in ("Remote", "Local", "RemoteHome", "LocalHome"):
+        if a in anns:
+            interfaces += annotation_args(anns[a]).get("value", [])
+    ev = evidence(path, anns[marker] if marker else cls)
+    facts.ejbs.append(EjbBean(name=bean_name, kind=kind, interfaces=sorted(set(interfaces)), jndi=jndi, evidence=ev))
+    if kind == "message-driven" and marker:
+        for dest in _DESTINATION.findall(text(anns[marker])):
+            facts.topics.append(
+                Topic(name=re.sub(r"^java:comp/env/", "", dest), direction="consume", system="jms", evidence=ev)
+            )
+
+
+def _soap(path: str, cls: ts.Node, facts: UnitFacts) -> None:
+    anns = annotations(cls)
+    name = text(cls.child_by_field_name("name"))
+    if "WebServiceClient" in anns:  # a generated client: the code calls this service
+        args = annotation_args(anns["WebServiceClient"], normalize=False)
+        wsdl = (args.get("wsdlLocation") or [""])[0]
+        target = wsdl.split("?", 1)[0] if wsdl.startswith("http") else (args.get("name") or [name])[0]
+        facts.clients.append(Client(kind="soap", target=target, evidence=evidence(path, anns["WebServiceClient"])))
+        return
+    sup = cls.child_by_field_name("superclass")
+    if name.endswith("ServiceLocator") or (sup is not None and text(sup).endswith("client.Service")):  # Axis 1
+        facts.clients.append(Client(kind="soap", target=name.removesuffix("Locator"), evidence=evidence(path, cls)))
+        return
+    if "WebService" not in anns or cls.type != "class_declaration":
+        return  # an annotated interface is a service endpoint interface, provider's or client's
+    args = annotation_args(anns["WebService"])
+    body = cls.child_by_field_name("body")
+    ops = []
+    if body is not None:
+        methods = [m for m in body.named_children if m.type == "method_declaration"]
+        marked = [m for m in methods if "WebMethod" in annotations(m)]
+        for m in marked or methods:
+            mods = next((c for c in m.children if c.type == "modifiers"), None)
+            if marked or (mods is not None and "public" in text(mods).split()):
+                ops.append(text(m.child_by_field_name("name")))
+    interface = (args.get("endpointInterface") or [None])[0]
+    facts.soap_services.append(
+        SoapService(
+            name=(args.get("serviceName") or args.get("name") or [name])[0],
+            port=(args.get("portName") or [None])[0],
+            interface=interface.rsplit(".", 1)[-1] if interface else None,
+            operations=ops,
+            evidence=evidence(path, anns["WebService"]),
+        )
+    )
+
+
+def _injections(path: str, field: ts.Node, facts: UnitFacts) -> None:
+    anns = annotations(field)
+    ftype = field.child_by_field_name("type")
+    type_name = re.sub(r"<.*", "", text(ftype)).rsplit(".", 1)[-1] if ftype is not None else ""
+    if "EJB" in anns:
+        args = annotation_args(anns["EJB"], normalize=False)
+        target = (args.get("lookup") or args.get("mappedName") or args.get("beanName") or [type_name])[0]
+        facts.clients.append(Client(kind="ejb", target=target, evidence=evidence(path, anns["EJB"])))
+    if "WebServiceRef" in anns:
+        args = annotation_args(anns["WebServiceRef"], normalize=False)
+        wsdl = (args.get("wsdlLocation") or [""])[0]
+        target = wsdl.split("?", 1)[0] if wsdl.startswith("http") else (args.get("value") or [type_name])[0]
+        facts.clients.append(Client(kind="soap", target=target, evidence=evidence(path, anns["WebServiceRef"])))
+    if "Resource" in anns and type_name in ("Queue", "Topic", "Destination"):
+        args = annotation_args(anns["Resource"], normalize=False)
+        dest = (args.get("lookup") or args.get("mappedName") or args.get("name") or [None])[0]
+        if dest:
+            facts.topics.append(
+                Topic(
+                    name=re.sub(r"^java:comp/env/", "", dest),
+                    direction="produce",
+                    system="jms",
+                    evidence=evidence(path, anns["Resource"]),
+                )
+            )
+
+
+def value_bindings(root: ts.Node) -> dict[str, str]:
+    """Fields and parameters bound to config keys with @Value("${key}")."""
+    out: dict[str, str] = {}
+    for node in walk(root):
+        if node.type not in ("field_declaration", "formal_parameter"):
+            continue
+        anns = annotations(node)
+        if "Value" not in anns:
+            continue
+        keys = [
+            m.group(1)
+            for raw in annotation_args(anns["Value"], normalize=False).get("value", [])
+            for m in _PLACEHOLDER.finditer(raw)
+        ]
+        if not keys:
+            continue
+        if node.type == "formal_parameter":
+            out[text(node.child_by_field_name("name"))] = keys[0]
+        else:
+            for d in node.named_children:
+                if d.type == "variable_declarator":
+                    out[text(d.child_by_field_name("name"))] = keys[0]
+    return out
+
+
 def _listeners(path: str, method: ts.Node, facts: UnitFacts) -> None:
     anns = annotations(method)
-    for name, system, key in (("KafkaListener", "kafka", "topics"), ("JmsListener", "jms", "destination")):
+    for name, system, key in (
+        ("KafkaListener", "kafka", "topics"),
+        ("JmsListener", "jms", "destination"),
+        ("RabbitListener", "amqp", "queues"),
+    ):
         if name in anns:
             args = annotation_args(anns[name])
             for topic in args.get(key, []) + (args.get("value", []) if name == "KafkaListener" else []):
@@ -195,44 +349,134 @@ def _concat_parts(node: ts.Node) -> list[ts.Node]:
     return [node]
 
 
-def _url_arg(node: ts.Node | None) -> str | None:
+def _bound(node: ts.Node, bindings: dict[str, str]) -> str | None:
+    """`${key}` when the node is a field or parameter bound with @Value("${key}")."""
+    name = text(node)
+    if node.type == "field_access" and name.startswith("this."):
+        name = name[5:]
+    elif node.type != "identifier":
+        return None
+    return f"${{{bindings[name]}}}" if name in bindings else None
+
+
+def _url_arg(node: ts.Node | None, bindings: dict[str, str] | None = None) -> str | None:
     """A URL argument: a literal, or a concatenation like `host + "/owners/" + id + "/pets"`.
-    A leading non-literal is the base URL (dropped); later ones are path parameters."""
+    A leading field bound to a config key becomes `${key}`; any other leading non-literal is the
+    base URL (dropped); later ones are path parameters."""
     if node is None:
         return None
+    bindings = bindings or {}
     if node.type == "string_literal":
         return unquote(text(node))
+    if node.type in ("identifier", "field_access"):
+        return _bound(node, bindings)
     if node.type != "binary_expression":
         return None
     parts = _concat_parts(node)
+    lead = _bound(parts[0], bindings)
     out: list[str] = []
     for i, part in enumerate(parts):
         if part.type == "string_literal":
             out.append(unquote(text(part)) or "")
+        elif i == 0 and lead:
+            out.append(lead)
         elif i > 0:
             out.append("{param}")
-    if not any(p.type == "string_literal" for p in parts):
+    if not any(p.type == "string_literal" for p in parts) and not lead:
         return None
     joined = "".join(out).split("?", 1)[0]
-    if parts[0].type != "string_literal" and not joined.startswith("/"):
+    if parts[0].type != "string_literal" and not lead and not joined.startswith("/"):
         joined = "/" + joined
     return joined
 
 
-def _invocation(path: str, call: ts.Node, facts: UnitFacts) -> None:
+_NOT_PORTS = {"getServerPort", "getLocalPort", "getRemotePort", "getDefaultPort", "getProxyPort", "getPort"}
+_JMS_SEND = {"send", "convertAndSend", "sendAndReceive", "convertSendAndReceive"}
+_CAMEL = {"from": "from", "to": "to", "toD": "to", "toF": "to", "wireTap": "to", "enrich": "to", "pollEnrich": "from"}
+_WS_SEND = ("marshalSendAndReceive", "sendSourceAndReceive", "sendAndReceive", "sendSourceAndReceiveToResult")
+_QNAME = re.compile(r'QName\(\s*"[^"]*"\s*,\s*"([^"]+)"')
+_NEW_URL = re.compile(r'new\s+URL\(\s*"(https?://[^"]+)"')
+
+
+def _jndi(path: str, call: ts.Node, name: str, facts: UnitFacts) -> None:
+    """A JNDI lookup: an EJB, a JMS destination, or (ignored) a datasource or factory."""
+    low = name.lower()
+    bare = re.sub(r"^java:comp/env/", "", name)
+    if "jdbc/" in low or "connectionfactory" in low or low.endswith(("factory", "datasource", "/ds")):
+        return
+    if re.match(r"^java:comp/[A-Z]", name) or any(p in low for p in ("concurrent/", "mail/", "/url/", "env/url")):
+        return  # platform objects (UserTransaction, BeanManager), executors, mail sessions, URL resources
+    if "jms/" in low or "queue" in low or "topic" in low:
+        facts.topics.append(Topic(name=bare, direction="produce", system="jms", evidence=evidence(path, call)))
+        return
+    facts.clients.append(Client(kind="ejb", target=name, evidence=evidence(path, call)))
+
+
+def _invocation(path: str, call: ts.Node, facts: UnitFacts, bindings: dict[str, str] | None = None) -> None:
     name = text(call.child_by_field_name("name"))
     obj = text(call.child_by_field_name("object")).lower()
     args = call.child_by_field_name("arguments")
     first = args.named_children[0] if args is not None and args.named_children else None
+    second = args.named_children[1] if args is not None and len(args.named_children) > 1 else None
     first_str = unquote(text(first)) if first is not None and first.type == "string_literal" else None
-    first_url = _url_arg(first)
+    first_url = _url_arg(first, bindings)
+    args_text = text(args) if args is not None else ""
+    ev = evidence(path, call)
+
+    if name == "lookup" and first_str:
+        _jndi(path, call, first_str, facts)
+        return
+    if name in _JMS_SEND and "jms" in obj and first_str:
+        facts.topics.append(Topic(name=first_str, direction="produce", system="jms", evidence=ev))
+        return
+    if name in ("convertAndSend", "send") and "rabbit" in obj and first_str:
+        facts.topics.append(Topic(name=first_str, direction="produce", system="amqp", evidence=ev))
+        return
+    if name in ("createQueue", "createTopic") and first_str:
+        facts.topics.append(Topic(name=first_str, direction="produce", system="jms", evidence=ev))
+        return
+    if name == "accessQueue" and first_str:  # IBM MQ classes for Java
+        direction = "consume" if "MQOO_INPUT" in args_text or "MQOO_BROWSE" in args_text else "produce"
+        facts.topics.append(Topic(name=first_str, direction=direction, system="ibm-mq", evidence=ev))
+        return
+    if name in _CAMEL and first_str and re.match(r"^[a-z][a-z0-9+-]*:", first_str):
+        facts.extend(camel(first_str, _CAMEL[name], ev))
+        return
+    if name == "create" and obj.endswith("service") and "QName" in args_text:
+        url, qname = _NEW_URL.search(args_text), _QNAME.search(args_text)
+        target = url.group(1).split("?", 1)[0] if url else qname.group(1) if qname else None
+        if target:
+            facts.clients.append(Client(kind="soap", target=target, evidence=ev))
+        return
+    if (
+        name.startswith(_WS_SEND)
+        and ("webservice" in obj or "template" in obj)
+        and first_url
+        and looks_like_url(first_url)
+    ):
+        facts.clients.append(Client(kind="soap", target=first_url, evidence=ev))
+        return
+    if name == "put" and "ENDPOINT_ADDRESS_PROPERTY" in args_text:
+        address = _url_arg(second, bindings)
+        if address and looks_like_url(address):
+            facts.clients.append(Client(kind="soap", target=address, evidence=ev))
+        return
+    if name == "call" and "soap" in obj:
+        address = _url_arg(second, bindings)
+        if address and looks_like_url(address):
+            facts.clients.append(Client(kind="soap", target=address, evidence=ev))
+        return
+    if re.fullmatch(r"get(\w+)Port", name) and name not in _NOT_PORTS and ("service" in obj or obj.startswith("new ")):
+        # A generated JAX-WS stub: new OrderService().getOrderServicePort(), or service.getXPort()
+        facts.clients.append(Client(kind="soap", target=name[3:-4], evidence=ev))
+        return
 
     if name in REST_TEMPLATE_CALLS and ("rest" in obj or "template" in obj) and first_url and looks_like_url(first_url):
         first_str = first_url
         method = REST_TEMPLATE_CALLS[name]
         if method is None and args is not None and len(args.named_children) > 1:
             method = text(args.named_children[1]).rsplit(".", 1)[-1].upper() or None
-        facts.clients.append(Client(kind="http", target=first_str, method=method, evidence=evidence(path, call)))
+        facts.clients.append(Client(kind="http", target=first_str, method=method, evidence=ev))
     elif name == "uri" and first_url and looks_like_url(first_url):
         first_str = first_url
         verb = None
@@ -240,7 +484,7 @@ def _invocation(path: str, call: ts.Node, facts: UnitFacts) -> None:
         if inner is not None and inner.type == "method_invocation":
             verb = text(inner.child_by_field_name("name")).upper() or None
         facts.clients.append(Client(kind="http", target=first_str, method=verb, evidence=evidence(path, call)))
-    elif name == "send" and ("kafka" in obj or "template" in obj) and first_str:
+    elif name == "send" and "kafka" in obj and first_str:
         facts.topics.append(Topic(name=first_str, direction="produce", evidence=evidence(path, call)))
     elif name in ("newBlockingStub", "newStub", "newFutureStub"):
         m = re.search(r"(\w+)Grpc$", text(call.child_by_field_name("object")))
@@ -256,13 +500,18 @@ class JavaPack:
     def facts(self, path: str, source: bytes) -> UnitFacts:
         facts = UnitFacts()
         root = parse("java", source)
+        bindings = value_bindings(root)
         for node in walk(root):
             if node.type in ("class_declaration", "interface_declaration"):
                 _class_routes(path, node, facts)
                 _entity(path, node, facts)
                 _grpc_server(path, node, facts)
+                _ejb(path, node, facts)
+                _soap(path, node, facts)
             elif node.type in ("method_declaration", "field_declaration"):
                 _listeners(path, node, facts)
+                if node.type == "field_declaration":
+                    _injections(path, node, facts)
             elif node.type == "method_invocation":
-                _invocation(path, node, facts)
+                _invocation(path, node, facts, bindings)
         return facts
