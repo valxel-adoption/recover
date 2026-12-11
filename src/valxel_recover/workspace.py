@@ -153,6 +153,47 @@ def _maven(path: str, text: str) -> _Module:
     return _Module(role, [f"{group}:{artifact}"] if group and artifact else [], deps)
 
 
+_DOTNET_TEST_PACKAGES = re.compile(r"^(Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest\.TestFramework)$", re.I)
+
+
+def _csproj(path: str, text: str) -> _Module:
+    """A .NET project: a web or worker SDK, or an executable, deploys; a test SDK reference makes it
+    a test project; anything else is a library. Others depend on it by its assembly name."""
+    try:
+        root = SafeET.fromstring(text.encode(), forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except Exception:
+        return _Module()
+    stem = posixpath.basename(path).removesuffix(".csproj")
+    values = {_local(e.tag): (e.text or "").strip() for e in root.iter() if e.text and e.text.strip()}
+    sdk = (root.get("Sdk") or "").lower()
+    refs = [
+        (e.get("Include") or "", _local(e.tag))
+        for e in root.iter()
+        if _local(e.tag) in ("ProjectReference", "PackageReference")
+    ]
+    if any(k == "PackageReference" and _DOTNET_TEST_PACKAGES.match(name) for name, k in refs):
+        role = "test"
+    elif (
+        sdk.endswith((".web", ".worker", ".blazorwebassembly"))
+        or values.get("OutputType", "").lower() in ("exe", "winexe")
+        or "Microsoft.WebApplication.targets" in text
+    ):
+        role = "service"
+    else:
+        role = "library"
+    deps = []
+    for name, kind in refs:
+        if kind == "ProjectReference" and name:
+            other = posixpath.basename(name.replace("\\", "/")).removesuffix(".csproj")
+            deps.append(ArtifactRef(artifact=f"dotnet:{other}", evidence=_ev(path)))
+        elif kind == "PackageReference" and name:
+            deps.append(ArtifactRef(artifact=f"dotnet:{name}", evidence=_ev(path)))
+    names = {f"dotnet:{stem}"} | ({f"dotnet:{values['AssemblyName']}"} if values.get("AssemblyName") else set())
+    if values.get("PackageId"):
+        names.add(f"dotnet:{values['PackageId']}")
+    return _Module(role, sorted(names), deps)
+
+
 def _gradle_path(repo: str, root: str) -> str:
     return f"{repo}::" + ("" if root == "." else ":" + root.replace("/", ":"))
 
@@ -353,6 +394,10 @@ def describe(repo: str, components: list[Component], entries: list[TreeEntry], r
     resolve dependencies on sibling directories to their artifacts."""
     by_path = {e.path: e for e in entries}
     files = [e.path for e in entries]
+    csprojs: dict[str, list[str]] = {}
+    for f in files:
+        if f.endswith(".csproj"):
+            csprojs.setdefault(posixpath.dirname(f), []).append(f)
     out = []
     for c in components:
         base = "" if c.root == "." else c.root + "/"
@@ -375,6 +420,9 @@ def describe(repo: str, components: list[Component], entries: list[TreeEntry], r
             mods.append(_Module("library" if nx["projectType"] == "library" else "service", [nx.get("name", c.name)]))
         if (t := _read(reader, by_path, base + "go.mod")) is not None:
             mods.append(_go(base + "go.mod", c.root, t, files))
+        for f in csprojs.get("" if c.root == "." else c.root, []):
+            if (t := _read(reader, by_path, f)) is not None:
+                mods.append(_csproj(f, t))
         for py in ("pyproject.toml", "setup.py"):
             if (t := _read(reader, by_path, base + py)) is not None:
                 mods.append(_python(base + py, t))

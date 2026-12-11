@@ -47,6 +47,9 @@ def _evidence_items(extract: UnitExtract) -> Iterable[tuple[str, Evidence]]:
         yield f"endpoints[{i}]", ep.evidence
     for i, call in enumerate(extract.outbound_calls):
         yield f"outbound_calls[{i}]", call.evidence
+    for i, cap in enumerate(extract.capabilities):
+        for e in cap.evidence:
+            yield f"capabilities[{i}]", e
 
 
 def check_evidence(where: str, ev: Evidence, code: Mapping[str, list[str]]) -> str | None:

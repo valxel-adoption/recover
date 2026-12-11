@@ -1,0 +1,14 @@
+# Reference estates whose recovered graphs are compared on every parser change (scripts/golden.py).
+# Pinned commits, so a change in the graph is a change in Recover, never in the estate.
+- name: eshop
+  url: https://github.com/dotnet/eShop.git
+  commit: f75cb1d7f56b6a65dbe0eb578a3e8317a542d6bd
+- name: online-boutique
+  url: https://github.com/GoogleCloudPlatform/microservices-demo.git
+  commit: cd7185dbb0818991ba8ec452d1770a85e8ad4c9b
+- name: petclinic
+  url: https://github.com/spring-petclinic/spring-petclinic-microservices.git
+  commit: 13ada3ceb08d51569ce8a0fbb20f34ca64a6ef8c
+- name: oracle-samples
+  url: https://github.com/oracle-samples/db-sample-schemas.git
+  commit: 6660bad68c07bd143430ace58565b3f727e17263

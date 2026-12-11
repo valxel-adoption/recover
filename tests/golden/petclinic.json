@@ -1,0 +1,41 @@
+{
+ "components": [
+  "(repo) (service)",
+  "grafana (service)",
+  "petclinic (service)",
+  "prometheus (service)",
+  "spring-petclinic-admin-server (service)",
+  "spring-petclinic-api-gateway (service)",
+  "spring-petclinic-config-server (service)",
+  "spring-petclinic-customers-service (service)",
+  "spring-petclinic-discovery-server (service)",
+  "spring-petclinic-genai-service (service)",
+  "spring-petclinic-vets-service (service)",
+  "spring-petclinic-visits-service (service)"
+ ],
+ "edges": [
+  "spring-petclinic-api-gateway -> spring-petclinic-customers-service [http] GET http://customers-service/owners/{param}",
+  "spring-petclinic-api-gateway -> spring-petclinic-customers-service [http] proxy /api/customer/**",
+  "spring-petclinic-api-gateway -> spring-petclinic-genai-service [http] proxy /api/genai/**",
+  "spring-petclinic-api-gateway -> spring-petclinic-vets-service [http] proxy /api/vet/**",
+  "spring-petclinic-api-gateway -> spring-petclinic-visits-service [http] GET /pets/visits",
+  "spring-petclinic-api-gateway -> spring-petclinic-visits-service [http] proxy /api/visit/**",
+  "spring-petclinic-config-server -> external:http:github.com [http] spring.cloud.config.server.git.uri",
+  "spring-petclinic-genai-service -> spring-petclinic-customers-service [http] GET /owners",
+  "spring-petclinic-genai-service -> spring-petclinic-customers-service [http] POST /owners",
+  "spring-petclinic-genai-service -> spring-petclinic-customers-service [http] POST /owners/{param}/pets",
+  "spring-petclinic-genai-service -> spring-petclinic-vets-service [http] GET /vets"
+ ],
+ "unresolved": [
+  "petclinic [http] datasources[0].url -> prometheus-server"
+ ],
+ "shared_tables": {},
+ "procedures": [],
+ "files": {
+  "not code": 145,
+  "unread code .cmd": 1,
+  "unread code .sh": 5,
+  "mapped": 85,
+  "test": 15
+ }
+}

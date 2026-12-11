@@ -104,7 +104,7 @@ def _build_targets(
     dirs: dict[str, str] = {}
     for e in entries:
         name = posixpath.basename(e.path)
-        if name in LEAF_BUILD_FILES and not is_skipped(e.path):
+        if (name in LEAF_BUILD_FILES or name.endswith(".csproj")) and not is_skipped(e.path):
             dirs.setdefault(posixpath.dirname(e.path) or ".", e.path)
     present = {posixpath.dirname(e.path) for e in entries}
     settings = "settings.gradle.kts" if any(e.path == "settings.gradle.kts" for e in entries) else "settings.gradle"

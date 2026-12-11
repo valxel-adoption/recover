@@ -48,10 +48,17 @@ old one is forgotten.
 | TypeScript and JavaScript | Express, Fastify and Koa routers, NestJS controllers, axios, fetch, Angular `HttpClient`, gRPC services and clients, kafkajs, `process.env` |
 | Python | FastAPI, Flask and Django routes, SQLAlchemy and Django models, requests, httpx and aiohttp, gRPC servicers and stubs, Kafka, Celery tasks, `os.environ` |
 | Go | net/http, gorilla/mux, gin, echo and chi routes, gRPC servers and clients, net/http clients, `database/sql` and GORM tables, Kafka writers and readers, `os.Getenv` |
+| C# and .NET | ASP.NET Core and Web API controller routes, minimal APIs and route groups, `HttpClient` calls (URLs followed through local variables and fields), gRPC services and clients, WCF service contracts, generated proxies and `ChannelFactory`, Entity Framework tables, raw SQL and stored procedures through ADO.NET, EF Core and Dapper, Kafka, RabbitMQ and Azure Service Bus, `IConfiguration` keys; projects, roles and references from `.csproj`; `appsettings*.json` and `web.config`/`app.config` connection strings, settings and WCF client endpoints |
+| PL/SQL and T-SQL | Packages, procedures, functions, triggers and views a schema defines; the procedures it calls (`pkg.proc(...)`, `EXEC`); tables it reads and writes; database links and linked servers; `UTL_HTTP` and APEX web service calls, `UTL_SMTP`, `UTL_FILE`, Oracle Advanced Queuing |
 | All | `.proto` services and methods, OpenAPI paths, `CREATE TABLE` in SQL migrations |
 
-Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
-service written in one shows up as an unresolved call, not a wrong edge.
+Calls into stored procedures from Java (`prepareCall`, `SimpleJdbcCall`, `@Procedure`,
+`@NamedStoredProcedureQuery`) and from C# join to the component whose SQL defines the procedure, as
+`procedure` edges.
+
+Other languages (Kotlin, Ruby, COBOL, ...) are inventoried but not yet parsed or mapped. Each job
+counts their files by extension as `unread code` in `counts.files`; a call to a service written in
+one shows up as an unresolved call, not a wrong edge.
 
 ### J2EE, SOA and config
 
@@ -136,6 +143,38 @@ which becomes the feature's first task:
 Runtime facts can name services the way observability does (`cartservice`); Recover maps each
 name to a component, exactly or by suffix, and holds back facts it can't place until it can.
 
+## From record to plan
+
+A recovered record is meant to support every conformance level, from L0 (the domain stays as it is,
+published over MCP) to a rebuild, so the owner can pick the level per domain and change it later
+without recovering again.
+
+| Stage | What it adds | Where |
+| --- | --- | --- |
+| Map | Capabilities per unit; business rules (`decisions`) and risks, each quoted | `extract.py` (prompt version 2) |
+| Summarize | Capabilities merged per component; endpoint purposes, rules, risks, schedules, flag and telemetry SDKs, routes its tests call | `reduce.py` |
+| Parsers | Who may call each route (Spring Security, Jakarta, ASP.NET Core); scheduled work (`@Scheduled`, EJB timers, Quartz, Hangfire, hosted services, `DBMS_SCHEDULER`, CronJobs, crontabs); read or write per table from SQL | `parsers/` |
+| Join | `table_access`: per table, which components read it, write it, or both | `reduce.py` |
+| Catalog | Each entry carries its capabilities (owners approve them; edits survive redrafts), rules, risks, schedules and delivery facts; `--compose` adds capabilities that span components, one model call per domain | `catalog.py`, `compose.py` |
+| Level report | For each component and domain, which levels the record supports, what it lacks, and the controls each level needs | `levels.py` |
+| Planner | Capabilities scored (criticality, risk, effort, owners' value; churn from git) and ordered outside-in or bottom-up, as work packages under `programs/<id>/` for a pull request to estate-governance (G1-P); or, to raise a domain in place, the level report's missing controls | `planning.py` |
+
+## Quality of recovered claims
+
+| Check | What it catches | Runs |
+| --- | --- | --- |
+| Validation | Invented files, lines, quotes and routes | Every unit (`validate.py`) |
+| Eval set | Accuracy per prompt and model version (`evals/`) | `valxel-recover eval`, when the prompt or model changes |
+| Claim reviewer | A real quote that doesn't support its claim | `--review`: rules always, every claim for sensitive data classes (`review.py`) |
+| Sampling audit | Drift: a new framework, a model update | `--audit-rate`: agreement rate in the job's counts |
+| Parser findings | What the model found that no parser did; traffic with no code edge | `valxel-recover findings` |
+| Run invariants and file coverage | A file in two units, a unit over budget; every file mapped or skipped with a reason | Every run, in the job's counts |
+| Golden estates | Graph changes on four reference estates at pinned commits | `scripts/golden.py`, in CI on parser changes and weekly |
+
+Owners' corrections live in `feedback/<domain>.yaml` in their governance repo. Approved ones become
+lessons in the map prompt for their scope (`--feedback`), re-mapping only the units they cover, and
+eval cases (`valxel-recover feedback export-evals`). See `feedback.py`.
+
 ## Running it
 
 ```sh
@@ -161,10 +200,24 @@ valxel-recover catalog --store .recover --out drafts --prefix acme- --existing g
 valxel-recover catalog --store .recover --out drafts --domains-from-owners   # a monorepo: domains by CODEOWNERS team
 valxel-recover ready acme-orders/api --store .recover --catalog catalog.yaml --adapter adapter.yaml
 
+# Batches through the gateway (half price), with the claim reviewer and a 5% audit
+valxel-recover run https://github.com/acme/orders --live --batch --review --audit-rate 0.05 --store .recover
+
+# What a job covered, parser gaps, levels, and a plan
+valxel-recover manifest JOB_ID --store .recover
+valxel-recover findings --store .recover
+valxel-recover levels --store .recover --domain payments
+valxel-recover plan --store .recover --domain payments --program pay-2027 --out ../estate-governance
+valxel-recover plan --store .recover --domain claims --program claims-l2 --path raise --level L2 --out ../estate-governance
+
+# The eval set, and owners' corrections
+valxel-recover eval --live --confirmed-only --min-recall 0.8 --min-precision 0.8
+valxel-recover feedback export-evals --governance ../payments-governance --source acme/ledger=../ledger
+
 # The jobs API and the MCP tools
 export VALXEL_RECOVER_API_KEY=... VALXEL_RECOVER_REPO_ROOT=/srv/repos
 valxel-recover serve --store /var/lib/recover --live
-valxel-recover mcp --store /var/lib/recover
+valxel-recover mcp --store /var/lib/recover --programs /srv/estate-governance
 ```
 
 On Google's Online Boutique, an offline run finds all 16 frontend routes, all 11 gRPC services and
@@ -180,6 +233,9 @@ All routes but `/healthz` need `Authorization: Bearer $VALXEL_RECOVER_API_KEY`.
 | `GET /v1/jobs/{id}` | The job's stage (`queued`, `discover`, `reduce`, `done`, `failed`), each repo's own stage (`discover`, `plan`, `map`, `reduce`, `done`, `failed`), and counts: units, cached, mapped, valid, needs review, model calls, tokens |
 | `GET /v1/jobs/{id}/inventory` | What Discover found per repo |
 | `GET /v1/jobs/{id}/extracts?status=needs_review` | Extracts, with their facts and validation errors; the adoption gate shows `needs_review` first |
+| `GET /v1/jobs/{id}/manifest` | Every unit: files, size, cache key, status, attempts, model, batch and round, reviewer rejections, parser findings |
+| `GET /v1/estate/findings` | Parser gaps: what the model found that parsers missed, and runtime-only edges |
+| `GET /v1/estate/levels?domain=` | The level report |
 | `GET /v1/estate/graph` | The estate graph: components, edges with evidence and runtime status, shared tables, unresolved calls |
 | `GET /v1/estate/coverage` | Repos in the graph and their commits; unresolved calls inside the estate (waiting on a repo not recovered yet, or code Recover can't read) and third-party hosts |
 | `POST /v1/estate/runtime` | Add runtime facts and rejoin; facts about components not recovered yet are kept until they are |
@@ -200,6 +256,10 @@ cloned shallow and blob-filtered.
 `find_capability`, `consumers_of`, `impact_of_change`, `estate_coverage`, `external_systems`,
 `readiness_check` and `repo_status`: the same answers as the query routes, all read-only, all from the estate graph. Agents use them before they design a change.
 
+`list_capabilities`, `level_report`, and, with `--programs`, `plan`, `next_packages` and `package`:
+a domain's capabilities, which levels it supports, and the approved program's packages for the
+orchestrator and domain agents.
+
 ## Data
 
 Extracts are derived from the customer's code, so the store lives inside the customer's own
@@ -208,12 +268,13 @@ job's data class allows. Runtime facts are edges and rates, never payloads.
 
 ## Not in this release
 
-- Batch submission through the LLM gateway's batch API (the requests are already batch-shaped).
+- Runtime latency and error budgets per edge (the observability server has the data; Recover doesn't read it yet).
+- Characterization tests per package, and the orchestrator taking plans in: tool work, after hardening.
 - A Postgres store with the Phase 1 tables; today's stores are in-memory and JSON files, for one
   instance. More than one instance needs Postgres and a shared job queue.
 - An LLM-written component summary and the overview document; the overview is a document phase in
   the Valxel SDLC tool, with the adoption gate.
-- Map and reduce evals in the tool's config gate.
+- The eval set's labels are `proposed`; a person confirms them before they gate a prompt change.
 
 ## License
 

@@ -23,6 +23,7 @@ def test_the_estate_joins_across_repos_and_languages(estate):
     job = run(store, estate)
     assert job.stage == JobStage.DONE, job.error
     assert job.counts.units == 3 and job.counts.valid == 3 and job.counts.needs_review == 0
+    assert job.counts.files["mapped"] == 5 and job.counts.files["test"] == 1
     assert job.repos == {"orders": JobStage.DONE, "platform": JobStage.DONE}
     assert edges(store, job) == {
         ("platform/gateway", "orders/orders", "grpc", "PricingService"),

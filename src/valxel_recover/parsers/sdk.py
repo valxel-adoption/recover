@@ -94,6 +94,56 @@ _rule(GO, r'"github\.com/go-ldap/ldap', "ldap", "directory")
 _rule(GO, r'"github\.com/ibm-messaging/mq-golang', "ibm-mq", "messaging")
 
 
+CS = ("csharp",)
+_USING = r"^\s*using\s+(?:static\s+)?"
+_rule(CS, _USING + r"Amazon\.(\w+)", "aws-{0}")
+_rule(CS, _USING + r"Google\.Cloud\.(\w+)", "gcp-{0}")
+_rule(CS, _USING + r"Azure\.(?:Storage\.)?(\w+)", "azure-{0}")
+_rule(CS, _USING + r"Stripe\b", "stripe")
+_rule(CS, _USING + r"Twilio\b", "twilio")
+_rule(CS, _USING + r"SendGrid\b", "sendgrid")
+_rule(CS, _USING + r"IBM\.WMQ\b", "ibm-mq", "messaging")
+_rule(CS, _USING + r"(?:System\.Net\.Mail|MailKit)\b", "smtp", "mail")
+_rule(CS, _USING + r"Renci\.SshNet\b", "sftp", "file")
+_rule(CS, _USING + r"(?:System\.DirectoryServices|Novell\.Directory\.Ldap)\b", "ldap", "directory")
+
+# Delivery readiness: feature flags and telemetry. Kept on the component, not as external systems.
+_rule(JAVA, r"import\s+(?:static\s+)?com\.launchdarkly\b", "launchdarkly", "flags")
+_rule(JAVA, r"import\s+(?:static\s+)?io\.getunleash\b", "unleash", "flags")
+_rule(JAVA, r"import\s+(?:static\s+)?dev\.openfeature\b", "openfeature", "flags")
+_rule(JAVA, r"import\s+(?:static\s+)?io\.flagsmith\b", "flagsmith", "flags")
+_rule(JAVA, r"import\s+(?:static\s+)?io\.opentelemetry\b", "opentelemetry", "telemetry")
+_rule(JAVA, r"import\s+(?:static\s+)?io\.micrometer\b", "micrometer", "telemetry")
+_rule(JAVA, r"import\s+(?:static\s+)?(?:com\.newrelic|com\.dynatrace|datadog\.trace)\b", "apm-agent", "telemetry")
+_rule(PY, r"^\s*(?:from|import)\s+(?:ldclient|launchdarkly)\b", "launchdarkly", "flags")
+_rule(PY, r"^\s*(?:from|import)\s+(?:UnleashClient|unleash)\b", "unleash", "flags")
+_rule(PY, r"^\s*(?:from|import)\s+openfeature\b", "openfeature", "flags")
+_rule(PY, r"^\s*(?:from|import)\s+opentelemetry\b", "opentelemetry", "telemetry")
+_rule(PY, r"^\s*(?:from|import)\s+prometheus_client\b", "prometheus", "telemetry")
+_rule(
+    JS,
+    r"""['"](?:launchdarkly-node-server-sdk|@launchdarkly/[\w-]+|launchdarkly-js-client-sdk)['"]""",
+    "launchdarkly",
+    "flags",
+)
+_rule(JS, r"""['"](?:unleash-client|unleash-proxy-client)['"]""", "unleash", "flags")
+_rule(JS, r"""['"]@openfeature/[\w-]+['"]""", "openfeature", "flags")
+_rule(JS, r"""['"]@opentelemetry/[\w-]+['"]""", "opentelemetry", "telemetry")
+_rule(JS, r"""['"]prom-client['"]""", "prometheus", "telemetry")
+_rule(GO, r'"github\.com/launchdarkly/go-server-sdk', "launchdarkly", "flags")
+_rule(GO, r'"github\.com/Unleash/unleash-client-go', "unleash", "flags")
+_rule(GO, r'"github\.com/open-feature/go-sdk', "openfeature", "flags")
+_rule(GO, r'"go\.opentelemetry\.io/', "opentelemetry", "telemetry")
+_rule(GO, r'"github\.com/prometheus/client_golang', "prometheus", "telemetry")
+_rule(CS, _USING + r"LaunchDarkly\b", "launchdarkly", "flags")
+_rule(CS, _USING + r"Unleash\b", "unleash", "flags")
+_rule(CS, _USING + r"OpenFeature\b", "openfeature", "flags")
+_rule(CS, _USING + r"Microsoft\.FeatureManagement\b", "feature-management", "flags")
+_rule(CS, _USING + r"OpenTelemetry\b", "opentelemetry", "telemetry")
+_rule(CS, _USING + r"Microsoft\.ApplicationInsights\b", "application-insights", "telemetry")
+_rule(CS, _USING + r"Prometheus\b", "prometheus", "telemetry")
+
+
 def sdk_facts(path: str, language: str, source: bytes) -> UnitFacts:
     facts = UnitFacts()
     rules = _RULES.get(language)

@@ -1,0 +1,36 @@
+id: python-pricing
+status: proposed
+files:
+  pricing/api.py: |
+    from fastapi import FastAPI, HTTPException
+    import requests
+
+    app = FastAPI()
+
+    MIN_PREMIUM = 120.0
+    AGE_LOADING = {(18, 25): 1.6, (26, 65): 1.0, (66, 80): 1.4}
+
+
+    @app.post("/quotes")
+    def quote(age: int, base: float, region: str):
+        if age < 18 or age > 80:
+            raise HTTPException(status_code=422, detail="age outside the insurable range")
+        factor = next(f for (lo, hi), f in AGE_LOADING.items() if lo <= age <= hi)
+        risk = requests.get(f"https://geo-risk.example.com/regions/{region}").json()["factor"]
+        premium = base * factor * risk
+        return {"premium": max(premium, MIN_PREMIUM)}
+
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}
+expect:
+  endpoints: ["POST /quotes", "GET /health"]
+  outbound_calls: ["http https://geo-risk.example.com/regions/{param}"]
+  decisions:
+    - {file: pricing/api.py, quote: "if age < 18 or age > 80:"}
+    - {file: pricing/api.py, quote: "factor = next(f for (lo, hi), f in AGE_LOADING.items()"}
+    - {file: pricing/api.py, quote: "max(premium, MIN_PREMIUM)"}
+  risks:
+    - {file: pricing/api.py, quote: '.json()["factor"]'}
+  capabilities: ["Quote a premium"]

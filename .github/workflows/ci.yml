@@ -23,6 +23,6 @@ jobs:
       - name: Install
         run: pip install -e ".[dev,lint]"
       - name: Lint
-        run: ruff check src tests && ruff format --check src tests
+        run: ruff check src tests scripts && ruff format --check src tests scripts
       - name: Test
         run: pytest --cov=valxel_recover --cov-report=term-missing

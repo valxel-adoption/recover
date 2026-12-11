@@ -1,0 +1,47 @@
+id: go-shipping
+status: proposed
+files:
+  shipping/handler.go: |
+    package shipping
+
+    import (
+    	"encoding/json"
+    	"net/http"
+    )
+
+    const freeShippingThreshold = 75.0
+
+    type QuoteRequest struct {
+    	Subtotal float64 `json:"subtotal"`
+    	Country  string  `json:"country"`
+    }
+
+    func Register(mux *http.ServeMux) {
+    	mux.HandleFunc("/shipping/quote", quote)
+    }
+
+    func quote(w http.ResponseWriter, r *http.Request) {
+    	var req QuoteRequest
+    	_ = json.NewDecoder(r.Body).Decode(&req)
+    	if req.Subtotal >= freeShippingThreshold && req.Country == "US" {
+    		json.NewEncoder(w).Encode(map[string]float64{"cost": 0})
+    		return
+    	}
+    	resp, err := http.Get("https://carrier.example.com/rates?country=" + req.Country)
+    	if err != nil {
+    		http.Error(w, "carrier unavailable", http.StatusBadGateway)
+    		return
+    	}
+    	defer resp.Body.Close()
+    	w.Header().Set("Content-Type", "application/json")
+    	w.Write([]byte(`{"cost": 9.99}`))
+    }
+expect:
+  endpoints: ["ANY /shipping/quote"]
+  outbound_calls: ["http https://carrier.example.com/rates"]
+  decisions:
+    - {file: shipping/handler.go, quote: 'req.Subtotal >= freeShippingThreshold && req.Country == "US"'}
+  risks:
+    - {file: shipping/handler.go, quote: "_ = json.NewDecoder(r.Body).Decode(&req)"}
+    - {file: shipping/handler.go, quote: 'w.Write([]byte(`{"cost": 9.99}`))'}
+  capabilities: ["Quote shipping"]

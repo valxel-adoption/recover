@@ -114,7 +114,10 @@ def _provides(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domai
         )
         name = f"{r.method} {r.path}"
         declared = name in declared_routes or any(_route_matches(d.split(" ", 1)[1], r.path) for d in declared_routes)
-        items.append(_iface("http", name, declared, consumers, visibility(consumers), r.evidence))
+        item = _iface("http", name, declared, consumers, visibility(consumers), r.evidence)
+        purpose = next((e.purpose for e in s.endpoints if _route_matches(e.path, r.path)), None)
+        item |= {"purpose": purpose, "auth": r.auth, "tested": name in s.tested_routes}
+        items.append(item)
     for g in s.provides_grpc:
         consumers = sorted({e.source for e in incoming if e.kind == EdgeKind.GRPC and e.detail == g.service})
         items.append(
@@ -224,6 +227,23 @@ def _entry(s: ComponentSummary, snap: RepoSnapshot, graph: SystemGraph, domain: 
         "tables": [{"name": t, "shared_with": [c for c in graph.shared_tables.get(t, []) if c != me]} for t in tables],
         "external_dependencies": sorted(externals.values(), key=lambda x: x["id"]),
         "exposed": exposed,
+        "capabilities": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "description": c.description,
+                "uses": c.uses,
+                "source": c.source,
+                "status": "draft",
+                "evidence": _ev(c.evidence[0]) if c.evidence else None,
+            }
+            for c in s.capabilities
+        ],
+        "rules": [{"text": c.text, "evidence": _ev(c.evidence[0])} for c in s.rules][:40],
+        "risks": [{"text": c.text, "evidence": _ev(c.evidence[0])} for c in s.risks][:40],
+        "table_access": {t: graph.table_access.get(t, {}).get(me, "unknown") for t in tables},
+        "schedules": [{"name": x.name, "trigger": x.trigger, "evidence": _ev(x.evidence)} for x in s.schedules],
+        "delivery": {"flags": s.flags, "telemetry": s.telemetry, "tested_routes": len(s.tested_routes)},
     }
 
 
@@ -250,6 +270,7 @@ def _merge(new: dict, old: dict) -> dict:
     doubles = {x.get("id"): x.get("test_double") for x in old.get("external_dependencies", []) if x.get("test_double")}
     for x in merged.get("external_dependencies", []):
         x["test_double"] = doubles.get(x["id"], x.get("test_double"))
+    merged["capabilities"] = _merge_capabilities(new.get("capabilities", []), old.get("capabilities", []))
     for k, v in old.items():  # fields an owner added that this module doesn't know about
         if k not in merged:
             merged[k] = v
@@ -263,6 +284,37 @@ def _merge(new: dict, old: dict) -> dict:
     return merged
 
 
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def _merge_capabilities(new: list[dict], old: list[dict]) -> list[dict]:
+    """Owners' edits to capabilities survive a redraft. A capability an owner approved keeps its name,
+    description and status, and becomes `changed` when what realises it (`uses`) changes. One an
+    owner added by hand (`source: owner`) stays; one an owner removed (`status: removed`) stays
+    removed; an approved one the code no longer shows stays, marked `changed` for the owner."""
+    previous = {c.get("id"): c for c in old if c.get("id")}
+    out = []
+    for c in new:
+        before = previous.pop(c["id"], None)
+        if before is None:
+            out.append(c)
+            continue
+        merged = dict(c)
+        for f in ("name", "description", "status", "approved_by", "value", "data_class"):
+            if before.get(f) is not None:
+                merged[f] = before[f]
+        if before.get("status") == "approved" and sorted(before.get("uses", [])) != sorted(c.get("uses", [])):
+            merged["status"] = "changed"
+        out.append(merged)
+    for c in previous.values():
+        if c.get("source") == "owner" or c.get("status") == "removed":
+            out.append(c)
+        elif c.get("status") in ("approved", "changed"):  # an owner's approval is never dropped silently
+            out.append({**c, "status": "changed", "note": "no longer proposed from the code"})
+    return out
+
+
 def draft(
     store: Store,
     *,
@@ -270,6 +322,7 @@ def draft(
     overrides: dict[str, str] | None = None,
     existing: dict[str, dict] | None = None,
     owners_as_domains: bool = False,
+    composites: dict[str, list[dict]] | None = None,
 ) -> dict[str, Any]:
     """Draft every domain's map entry and catalog. `existing` holds catalogs already in the
     governance repos, by domain id, so a redraft keeps owners' work."""
@@ -325,6 +378,12 @@ def draft(
             if gone_id not in {e["id"] for e in merged}:
                 merged.append({**gone, "status": "removed", "changes": ["- no longer in the estate graph"]})
         cat["components"] = merged
+        new_caps = [
+            {"id": f"{d}#{_slug(c['name'])}", **c} for c in (composites or {}).get(d, [])
+        ]  # capabilities spanning components (compose.py), kept through redrafts like any entry
+        old_caps = ((existing or {}).get(d) or {}).get("capabilities", [])
+        if new_caps or old_caps:
+            cat["capabilities"] = _merge_capabilities(new_caps, old_caps) if composites is not None else old_caps
         cat["summary"] = {
             status: sum(1 for e in merged if e["status"] == status)
             for status in ("draft", "changed", "approved", "removed")

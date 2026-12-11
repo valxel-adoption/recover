@@ -1,0 +1,47 @@
+id: csharp-orders
+status: proposed
+files:
+  src/Orders.Api/OrdersController.cs: |
+    using Microsoft.AspNetCore.Mvc;
+
+    [ApiController]
+    [Route("api/orders")]
+    public class OrdersController : ControllerBase
+    {
+        private const int MaxLinesPerOrder = 50;
+        private readonly HttpClient _payments;
+        private readonly IDbConnection _db;
+
+        public OrdersController(HttpClient payments, IDbConnection db)
+        {
+            _payments = payments;
+            _db = db;
+        }
+
+        [HttpPost]
+        public async Task<IActionResult> Place(OrderRequest request)
+        {
+            if (request.Lines.Count == 0 || request.Lines.Count > MaxLinesPerOrder)
+                return BadRequest("an order has between 1 and 50 lines");
+            var inStock = await _db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM stock WHERE sku = @sku AND quantity >= @qty", request.Lines[0]);
+            if (inStock == 0)
+                return Conflict("out of stock");
+            var charge = await _payments.PostAsJsonAsync("https://payments.example.com/v1/charges", request.Payment);
+            charge.EnsureSuccessStatusCode();
+            await _db.ExecuteAsync("pkg_orders.place", new { request.CustomerId }, commandType: CommandType.StoredProcedure);
+            return Accepted();
+        }
+
+        [HttpGet("{id}")]
+        public async Task<IActionResult> Get(int id) =>
+            Ok(await _db.QuerySingleAsync<Order>("SELECT * FROM orders WHERE id = @id", new { id }));
+    }
+expect:
+  endpoints: ["POST /api/orders", "GET /api/orders/{id}"]
+  outbound_calls: ["http https://payments.example.com/v1/charges", "table stock", "table orders", "procedure pkg_orders.place"]
+  decisions:
+    - {file: src/Orders.Api/OrdersController.cs, quote: "request.Lines.Count > MaxLinesPerOrder"}
+    - {file: src/Orders.Api/OrdersController.cs, quote: "if (inStock == 0)"}
+  risks:
+    - {file: src/Orders.Api/OrdersController.cs, quote: "request.Lines[0]"}
+  capabilities: ["Place an order", "Look up an order"]

@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 from .models import (
+    Capability,
     Component,
     ComponentSummary,
     ConfigEndpoint,
@@ -33,6 +34,7 @@ from .models import (
     Evidence,
     Exposure,
     ExternalSystem,
+    ExtractCapability,
     ExtractRecord,
     RuntimeFact,
     RuntimeStatus,
@@ -83,6 +85,7 @@ def summarize(
     for name, members in sorted(groups.items()):
         s = ComponentSummary(repo=repo, component=name, units=[u.unit_id for u in members])
         terms: Counter[str] = Counter()
+        caps: list[tuple[ExtractCapability, str]] = []
         for u in members:
             rec = records.get(u.cache_key)
             if rec is None:
@@ -101,12 +104,57 @@ def summarize(
             s.exposures += f.exposures
             s.config_values += f.config_values
             s.rewrites += f.rewrites
+            s.provides_procedures += f.procedures
+            s.schedules += f.schedules
+            s.flags += [u.system for u in f.sdk_uses if u.kind == "flags" and u.system not in s.flags]
+            s.telemetry += [u.system for u in f.sdk_uses if u.kind == "telemetry" and u.system not in s.telemetry]
             if rec.extract is not None:
-                s.responsibilities += rec.extract.responsibilities
-                terms.update(t.lower() for t in rec.extract.domain_terms)
+                x = rec.extract
+                s.responsibilities += x.responsibilities
+                s.endpoints += x.endpoints
+                s.rules += x.decisions
+                s.risks += x.risks
+                caps += [(c, rec.model) for c in x.capabilities]
+                terms.update(t.lower() for t in x.domain_terms)
         s.domain_terms = [t for t, _ in terms.most_common(20)]
+        s.capabilities = merge_capabilities(f"{repo}/{name}", caps)
         summaries.append(s)
     return summaries
+
+
+def _combine_access(seen: str | None, now: str) -> str:
+    """read + write = both; a known access beats unknown (an ORM entity beside a SELECT)."""
+    if seen is None or seen == "unknown":
+        return now
+    return seen if now in ("unknown", seen) else "both"
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def merge_capabilities(component: str, proposals: list[tuple[ExtractCapability, str]]) -> list[Capability]:
+    """A component's capabilities: its units' proposals merged by name, uses and evidence pooled.
+    shortcut: merges exact names only (after case and punctuation); a model pass to merge synonyms
+    ("Place order" and "Submit an order") comes with the domain pass."""
+    merged: dict[str, Capability] = {}
+    for p, model in proposals:
+        key = _slug(p.name)
+        if not key:
+            continue
+        cap = merged.setdefault(
+            key,
+            Capability(
+                id=f"{component}#{key}",
+                name=p.name,
+                description=p.description,
+                component=component,
+                source="routes" if model == "stub" else "model",
+            ),
+        )
+        cap.uses += [u for u in p.uses if u not in cap.uses]
+        cap.evidence += p.evidence
+    return list(merged.values())
 
 
 def attach_repo_facts(
@@ -153,6 +201,7 @@ def attach_repo_facts(
         ("exposures", "exposures"),
         ("config_values", "config_values"),
         ("rewrites", "rewrites"),
+        ("schedules", "schedules"),
     ):
         for item in getattr(facts, field):
             path = item.evidence.path if item.evidence else ""
@@ -315,6 +364,13 @@ def resolve_runtime(summaries: list[ComponentSummary], facts: Iterable[RuntimeFa
     return out
 
 
+def _proc_names(name: str) -> list[str]:
+    """A procedure's name and its shorter forms, most qualified first: a caller may or may not name
+    the schema ("app.pkg_orders.place", "pkg_orders.place"). A bare name is the last resort."""
+    parts = [p.strip('[]"').lower() for p in name.split(".") if p.strip('[]"')]
+    return [".".join(parts[i:]) for i in range(len(parts))]
+
+
 def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ()) -> SystemGraph:
     ident = {id(s): f"{s.repo}/{s.component}" for s in summaries}
     by_key = {_key(s.component): ident[id(s)] for s in summaries}
@@ -323,8 +379,12 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
     grpc_providers: dict[str, set[str]] = defaultdict(set)
     ejb_providers: dict[str, set[str]] = defaultdict(set)
     soap_providers: dict[str, set[str]] = defaultdict(set)
+    proc_providers: dict[str, set[str]] = defaultdict(set)
     for s in summaries:
         me = ident[id(s)]
+        for p in s.provides_procedures:
+            for name in _proc_names(p.name):
+                proc_providers[name].add(me)
         for g in s.provides_grpc:
             grpc_providers[g.service].add(me)
         for b in s.provides_ejb:
@@ -426,6 +486,16 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
                     continue  # a client of its own service (a shipped stub, a health check)
                 link(me, providers, EdgeKind.GRPC, c.target, ev)
                 continue
+            if c.kind == "procedure":
+                hits: set[str] = set()
+                for name in _proc_names(c.target):  # most qualified first: schema.pkg.proc, pkg.proc, proc
+                    hits = proc_providers.get(name, set())
+                    if hits:
+                        break
+                if me in hits:
+                    continue  # a procedure of its own
+                link(me, hits if len(hits) == 1 else set(), EdgeKind.PROCEDURE, c.target, ev)
+                continue
             if c.kind == "feign":
                 found = by_key.get(_key(c.target))
                 link(me, {found} if found else set(), EdgeKind.HTTP, c.target, ev)
@@ -508,6 +578,8 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
                     Edge(source=me, target=None, kind=kind, detail=f"{ep.key} -> {ep.host}", evidence=[ep.evidence])
                 )
         for use in s.sdk_uses:
+            if use.kind in ("flags", "telemetry"):
+                continue  # recorded on the component, not a system it talks to
             if use.system in config_systems:
                 continue  # config names the actual server, which says more than the library
             kind = EdgeKind.SDK if use.kind == "sdk" else EdgeKind(use.kind)
@@ -583,6 +655,11 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
         for e in s.tables:
             tables[e.table].add(ident[id(s)])
     shared = {t: sorted(owners) for t, owners in sorted(tables.items()) if len(owners) > 1}
+    access: dict[str, dict[str, str]] = defaultdict(dict)
+    for s in summaries:
+        for e in s.tables:
+            me = ident[id(s)]
+            access[e.table][me] = _combine_access(access[e.table].get(me), e.access or "unknown")
 
     exposures: list[Exposure] = []
     seen_exposure: set[tuple] = set()
@@ -617,6 +694,7 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
         components=summaries,
         edges=edges,
         shared_tables=shared,
+        table_access={t: dict(sorted(c.items())) for t, c in sorted(access.items())},
         unresolved_calls=_dedupe(unresolved),
         externals=sorted(externals.values(), key=lambda x: x.id),
         exposures=exposures,

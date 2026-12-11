@@ -1,0 +1,42 @@
+{
+ "components": [
+  "(repo) (unknown)"
+ ],
+ "edges": [],
+ "unresolved": [],
+ "shared_tables": {},
+ "procedures": [
+  "(repo) add_job_history",
+  "(repo) coe_configuration.folderdatabasesummary",
+  "(repo) coe_configuration.getdatabasesummary",
+  "(repo) coe_configuration.setftpport",
+  "(repo) coe_configuration.sethttpport",
+  "(repo) coe_configuration.setxdbport",
+  "(repo) coe_dom_helper.appendelement",
+  "(repo) coe_dom_helper.boolean_to_raw",
+  "(repo) coe_dom_helper.boolean_to_varchar",
+  "(repo) coe_dom_helper.getbooleanvalue",
+  "(repo) coe_dom_helper.gettextnodevalue",
+  "(repo) coe_dom_helper.raw_to_boolean",
+  "(repo) coe_dom_helper.raw_to_varchar",
+  "(repo) coe_dom_helper.varchar_to_boolean",
+  "(repo) coe_dom_helper.varchar_to_raw",
+  "(repo) coe_tools.releasedavlocks",
+  "(repo) coe_tools.touchresource",
+  "(repo) coe_utilities.addusermetadatanode",
+  "(repo) coe_utilities.createdirectorytree",
+  "(repo) coe_utilities.createhomefolder",
+  "(repo) coe_utilities.getbinarycontent",
+  "(repo) coe_utilities.getfilecontent",
+  "(repo) coe_utilities.put_xml",
+  "(repo) coe_utilities.renamecollectiontable",
+  "(repo) coe_utilities.uploadfiles",
+  "(repo) get_phone_number_f",
+  "(repo) secure_dml"
+ ],
+ "files": {
+  "not code": 221,
+  "mapped": 86,
+  "too large": 3
+ }
+}

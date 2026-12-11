@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import ComponentSummary, SystemGraph
+from .models import ComponentSummary, RuntimeStatus, SystemGraph
 from .store import Store
 
 
@@ -192,6 +192,55 @@ def _node(x: Any) -> dict[str, Any]:
     if x.possibly:
         out["possibly_component"] = x.possibly
     return out
+
+
+def job_manifest(store: Store, job_id: str) -> dict[str, Any]:
+    """Every unit a job covered: its files, size, cache key, outcome, attempts, model, batch and
+    round, and what the reviewer and the parser comparison found. Cached units appear with the
+    record they reused."""
+    job = store.get_job(job_id)
+    if job is None:
+        raise NotFound(f"no job {job_id}")
+    units = [
+        {
+            "repo": r.repo,
+            "unit": r.unit_id,
+            "files": r.files,
+            "est_tokens": r.est_tokens,
+            "cache_key": r.cache_key,
+            "status": r.status.value,
+            "attempts": r.attempts,
+            "model": r.model,
+            "batch": r.batch,
+            "round": r.round,
+            "errors": r.errors[:5],
+            "findings": r.findings,
+            "rejected": r.rejected,
+            "parse_errors": r.facts.parse_errors,
+        }
+        for r in sorted(store.extracts_for(job_id), key=lambda r: (r.repo, r.unit_id))
+    ]
+    return {"job": job_id, "counts": job.counts.model_dump(), "units": units}
+
+
+def findings(store: Store) -> dict[str, Any]:
+    """Parser gaps across the estate: what the model found that no parser reported, and traffic seen
+    at runtime with no edge in the code. Both are leads for parser work, not errors in the graph."""
+    graph = estate_graph(store)
+    from_model = []
+    seen: set[str] = set()
+    for job in store.list_jobs():
+        for r in store.extracts_for(job.job_id):
+            if r.cache_key in seen:
+                continue
+            seen.add(r.cache_key)
+            from_model += [{"repo": r.repo, "unit": r.unit_id, "finding": f} for f in r.findings]
+    runtime_only = [
+        {"source": e.source, "target": e.target, "kind": e.kind.value, "detail": e.detail}
+        for e in graph.edges
+        if e.runtime == RuntimeStatus.RUNTIME_ONLY
+    ]
+    return {"model_found_parser_missed": from_model, "runtime_only_edges": runtime_only}
 
 
 def coverage(store: Store) -> dict[str, Any]:

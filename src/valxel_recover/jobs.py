@@ -14,16 +14,20 @@ recovers stay unresolved until that batch finishes, and then resolve without any
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import logging
+import re
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .extract import ExtractionClient, MapRequest
+from . import review
+from .extract import ExtractionClient, MapRequest, MapResponse
 from .gitutil import blobs, clone, ls_tree, resolve_commit, tree_shas
 from .inventory import inventory
 from .models import (
@@ -38,18 +42,29 @@ from .models import (
     RuntimeFact,
     SystemGraph,
     Unit,
+    UnitExtract,
     UnitFacts,
     utcnow,
 )
 from .parsers import config_facts, contract_facts, facts_for, is_config_file, is_contract_file, wsdl_services
-from .planner import DEFAULT_TOKEN_BUDGET, SOURCE_EXTENSIONS, is_skipped, is_test_path, plan_units
+from .planner import (
+    DEFAULT_TOKEN_BUDGET,
+    SOURCE_EXTENSIONS,
+    coverage,
+    is_skipped,
+    is_test_path,
+    language_of,
+    plan_units,
+)
 from .reduce import attach_repo_facts, component_for, component_for_path, join, resolve_runtime, summarize
+from .review import Reviewer
 from .store import Store
-from .validate import validate
+from .validate import normalize_route, validate
 
 log = logging.getLogger(__name__)
 
 DEFAULT_RETRIES = 2
+DEFAULT_BATCH_MIN = 20
 DEFAULT_REPO_WORKERS = 3
 DEFAULT_MAX_IN_FLIGHT = 16
 
@@ -86,7 +101,16 @@ class Runner:
         repo_workers: int = DEFAULT_REPO_WORKERS,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
         workdir: Path | None = None,
+        batch: bool = False,
+        batch_min: int = DEFAULT_BATCH_MIN,
+        reviewer: Reviewer | None = None,
+        audit_rate: float = 0.0,
+        lessons: Callable[[str], list[str]] | None = None,
     ):
+        """`batch`: map a repo's uncached units as Message Batches, in rounds (a round with fewer
+        than `batch_min` units, and the last retry round, go live). `reviewer`: check high-stakes
+        claims and audit `audit_rate` of accepted units. `lessons`: owners' approved corrections
+        for a repo, carried in its map prompt."""
         self.store = store
         self.client = client
         self.retries = retries
@@ -94,8 +118,19 @@ class Runner:
         self.workers = workers or max(1, max_in_flight)
         self.repo_workers = repo_workers
         self.workdir = workdir
+        self.batch = batch
+        self.batch_min = batch_min
+        self.reviewer = reviewer
+        self.audit_rate = audit_rate
+        self.lessons = lessons
         self._calls = threading.BoundedSemaphore(max(1, max_in_flight))
         self._estate = threading.Lock()
+        self._repos: dict[str, threading.Lock] = {}  # one per repo: its snapshot is read, merged and written under it
+        self._repos_guard = threading.Lock()
+
+    def _repo_lock(self, name: str) -> threading.Lock:
+        with self._repos_guard:
+            return self._repos.setdefault(name, threading.Lock())
 
     def _update(self, job: Job, lock: threading.Lock, stage: JobStage | None = None, repo: str | None = None) -> None:
         with lock:
@@ -172,6 +207,7 @@ class Runner:
                 "forget it first if this one replaces it"
             )
         self._update(job, lock, JobStage.DISCOVER, repo=name)
+        lessons = self.lessons(name) if self.lessons is not None else []
         path = self._local(scope, tmp)
         commit = resolve_commit(path, scope.commit)
         entries = ls_tree(path, commit)
@@ -184,7 +220,7 @@ class Runner:
             self._update(job, lock, JobStage.PLAN, repo=name)
             units = [
                 u
-                for u in plan_units(name, entries, self.token_budget)
+                for u in plan_units(name, entries, self.token_budget, salt=_salt(lessons))
                 if in_scope is None or ((c := component_for(u, inv.components)) is not None and c.name in in_scope)
             ]
             contracts = UnitFacts()
@@ -210,21 +246,41 @@ class Runner:
             # Only the files that need mapping are read: a re-run of a large monorepo after a small
             # change reads a handful of files, not the repo.
             sources = {f.path: reader.read(f.blob_sha) for u in todo for f in u.files}
+            test_literals = _test_literals(entries, inv, in_scope, reader)
 
+        problems = unit_problems(units, self.token_budget)
+        roots = [c.root for c in inv.components if in_scope is None or c.name in in_scope]
+        files = coverage(e for e in entries if in_scope is None or any(_under(e.path, r) for r in roots))
         with lock:
+            for reason, n in files.items():
+                job.counts.files[reason] = job.counts.files.get(reason, 0) + n
             job.counts.units += len(units)
             job.counts.cached += cached
+            job.counts.problems += [f"{name}: {p}" for p in problems]
         self._update(job, lock, JobStage.MAP, repo=name)
         glossary = sorted({c.name for c in inv.components})
         repo_facts = _repo_facts(inv, contracts)
-        with ThreadPoolExecutor(max_workers=max(1, min(self.workers, len(todo) or 1))) as pool:
-            for rec, usage in pool.map(lambda u: self._map_unit(job, u, sources, glossary, repo_facts), todo):
+        works = [self._prepare(u, sources, glossary, repo_facts, lessons) for u in todo]
+        self._map(works)
+        with ThreadPoolExecutor(max_workers=max(1, min(self.workers, len(works) or 1))) as pool:
+            for rec, w in pool.map(lambda w: (self._finish(job, w), w), works):
                 self.store.put_extract(rec)
                 with lock:
-                    job.counts.model_calls += usage[0]
-                    job.counts.input_tokens += usage[1]
-                    job.counts.output_tokens += usage[2]
+                    job.counts.model_calls += w.calls
+                    job.counts.input_tokens += w.tokens_in
+                    job.counts.output_tokens += w.tokens_out
+                    job.counts.batches += len(w.batches)
                     job.counts.mapped += 1
+                    if w.audited:
+                        job.counts.audit_sampled += 1
+                        job.counts.audit_claims += w.audited
+                        job.counts.audit_agreed += w.audited - len(w.audit_rejected)
+                    job.counts.findings += len(rec.findings)
+                    job.counts.reviewed += rec.reviewed
+                    job.counts.rejected += len(rec.rejected)
+                    for path in rec.facts.parse_errors:
+                        lang = language_of(path) or "unknown"
+                        job.counts.parse_failures[lang] = job.counts.parse_failures.get(lang, 0) + 1
                     if rec.status == ExtractStatus.VALID:
                         job.counts.valid += 1
                     else:
@@ -239,83 +295,170 @@ class Runner:
         summaries = attach_repo_facts(
             name, summarize(name, units, records, inv.components), repo_config, inv.components, in_scope
         )
+        for s in summaries:
+            literals = test_literals.get(s.component, set())
+            s.tested_routes = sorted(
+                {f"{r.method} {r.path}" for r in s.provides_routes if any(route_hit(r.path, x) for x in literals)}
+            )
         commits = {s.component: commit for s in summaries}
         roots = {c.name: c.root for c in inv.components}
         fingerprints = {s.component: trees[roots[s.component]] for s in summaries if roots.get(s.component) in trees}
-        if in_scope is not None and known is not None:
-            # A run over part of the repo: the rest keeps what earlier runs found, if it still exists.
-            still = set(roots) - in_scope
-            kept = [k for k in known.summaries if k.component in still]
-            summaries = sorted(summaries + kept, key=lambda x: x.component)
-            commits |= {k.component: known.component_commits.get(k.component, known.commit) for k in kept}
-            fingerprints |= {
-                k.component: known.component_trees[k.component] for k in kept if k.component in known.component_trees
-            }
-        self.store.put_snapshot(
-            RepoSnapshot(
-                repo=name,
-                source=source,
-                commit=commit,
-                job_id=job.job_id,
-                data_class=job.data_class,
-                units=len(units),
-                needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
-                owners=inv.owners,
-                components_discovered=sorted(roots),
-                component_commits=commits,
-                component_trees=fingerprints,
-                test_files=_test_files(entries, inv),
-                declared=DeclaredContracts(
-                    routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
-                    grpc=sorted({g.service for g in contracts.grpc_services}),
-                    soap=sorted(declared_soap),
-                ),
-                summaries=summaries,
+        # Read, merge and write the snapshot under the repo's lock, merging into the snapshot as it
+        # stands now: another run of this repo (a different path scope) may have written since this
+        # one started, and its components must survive this write.
+        with self._repo_lock(name):
+            current = self.store.get_snapshot(name)
+            if current is not None and current.source != source:
+                raise ValueError(f"the estate now has a repo named {name} from {current.source}; not overwriting it")
+            if in_scope is not None and current is not None:
+                # A run over part of the repo: the rest keeps what other runs found, if it still exists.
+                still = set(roots) - in_scope
+                kept = [k for k in current.summaries if k.component in still]
+                summaries = sorted(summaries + kept, key=lambda x: x.component)
+                commits |= {k.component: current.component_commits.get(k.component, current.commit) for k in kept}
+                fingerprints |= {
+                    k.component: current.component_trees[k.component]
+                    for k in kept
+                    if k.component in current.component_trees
+                }
+            self.store.put_snapshot(
+                RepoSnapshot(
+                    repo=name,
+                    source=source,
+                    commit=commit,
+                    job_id=job.job_id,
+                    data_class=job.data_class,
+                    units=len(units),
+                    needs_review=sum(1 for r in records.values() if r.status == ExtractStatus.NEEDS_REVIEW),
+                    owners=inv.owners,
+                    components_discovered=sorted(roots),
+                    component_commits=commits,
+                    component_trees=fingerprints,
+                    test_files=_test_files(entries, inv),
+                    declared=DeclaredContracts(
+                        routes=sorted({f"{r.method} {r.path}" for r in contracts.routes}),
+                        grpc=sorted({g.service for g in contracts.grpc_services}),
+                        soap=sorted(declared_soap),
+                    ),
+                    summaries=summaries,
+                )
             )
-        )
         self._update(job, lock, JobStage.DONE, repo=name)
 
-    def _map_unit(
-        self, job: Job, unit: Unit, sources: dict[str, bytes], glossary: list[str], repo_facts: list[str]
-    ) -> tuple[ExtractRecord, tuple[int, int, int]]:
+    def _prepare(
+        self, unit: Unit, sources: dict[str, bytes], glossary: list[str], repo_facts: list[str], lessons: list[str]
+    ) -> _Work:
         code = {f.path: sources[f.path].decode("utf-8", "replace") for f in unit.files}
         facts = UnitFacts()
         for f in unit.files:
             facts.extend(facts_for(f.path, f.language, sources[f.path]))
-        req = MapRequest(unit=unit, code=code, glossary=glossary, repo_facts=repo_facts, facts=facts)
-        errors: list[str] = []
-        extract = None
-        model = self.client.model
-        attempts = 0
-        calls = tokens_in = tokens_out = 0
-        for attempt in range(self.retries + 1):
-            attempts = attempt + 1
-            req.errors = errors
+        req = MapRequest(unit=unit, code=code, glossary=glossary, repo_facts=repo_facts, facts=facts, lessons=lessons)
+        return _Work(unit=unit, req=req, model=self.client.model)
+
+    def _apply(self, w: _Work, resp: MapResponse, round_: int) -> None:
+        w.attempts += 1
+        w.round = round_
+        w.model = resp.model
+        w.calls += 1 if resp.model != "stub" else 0
+        w.tokens_in += resp.input_tokens
+        w.tokens_out += resp.output_tokens
+        if resp.batch and resp.batch not in w.batches:
+            w.batches.append(resp.batch)
+        if resp.error:
+            w.errors = [resp.error]
+            return
+        w.extract, w.errors = validate(resp.data, w.req.code, w.req.facts)
+
+    def _live(self, w: _Work, round_: int) -> None:
+        while w.extract is None and w.attempts <= self.retries:
+            w.req.errors = w.errors
             with self._calls:  # one cap across every repo and job on this runner
-                resp = self.client.extract(req)
-            model = resp.model
-            calls += 1 if resp.model != "stub" else 0
-            tokens_in += resp.input_tokens
-            tokens_out += resp.output_tokens
-            if resp.error:
-                errors = [resp.error]
-                continue
-            extract, errors = validate(resp.data, code, facts)
-            if extract is not None:
+                resp = self.client.extract(w.req)
+            self._apply(w, resp, round_)
+            round_ += 1
+
+    def _map(self, works: list[_Work]) -> None:
+        """Map every unit: live, one call each (in parallel under the cap); or in batch rounds,
+        where each round sends the units still without a valid record, with their errors, and a
+        small round or the last one goes live."""
+        batch_ok = self.batch and hasattr(self.client, "extract_batch")
+        round_ = 1
+        while batch_ok:
+            pending = [w for w in works if w.extract is None and w.attempts <= self.retries]
+            if not pending or len(pending) < self.batch_min or round_ > self.retries:
                 break
-        record = ExtractRecord(
-            cache_key=unit.cache_key,
-            repo=unit.repo,
-            unit_id=unit.unit_id,
-            status=ExtractStatus.VALID if extract is not None else ExtractStatus.NEEDS_REVIEW,
+            for w in pending:
+                w.req.errors = w.errors
+            for w, resp in zip(pending, self.client.extract_batch([w.req for w in pending]), strict=True):
+                self._apply(w, resp, round_)
+            round_ += 1
+        pending = [w for w in works if w.extract is None and w.attempts <= self.retries]
+        with ThreadPoolExecutor(max_workers=max(1, min(self.workers, len(pending) or 1))) as pool:
+            list(pool.map(lambda w: self._live(w, round_), pending))
+
+    def _finish(self, job: Job, w: _Work) -> ExtractRecord:
+        """Review and audit a mapped unit, and make its record."""
+        extract, errors = w.extract, list(w.errors)
+        rejected: list[str] = []
+        reviewed = 0
+        if extract is not None and self.reviewer is not None:
+            reviewed, rejected, tin, tout = review.check(
+                self.reviewer, review.high_stakes(extract, job.data_class), w.req.code
+            )
+            w.tokens_in, w.tokens_out = w.tokens_in + tin, w.tokens_out + tout
+            if review.sampled(w.unit.cache_key, self.audit_rate):
+                n, w.audit_rejected, tin, tout = review.check(self.reviewer, review.all_claims(extract), w.req.code)
+                w.audited = n
+                w.tokens_in, w.tokens_out = w.tokens_in + tin, w.tokens_out + tout
+            if rejected:
+                errors += [f"reviewer: {r}" for r in rejected]
+        valid = extract is not None and not rejected
+        return ExtractRecord(
+            cache_key=w.unit.cache_key,
+            repo=w.unit.repo,
+            unit_id=w.unit.unit_id,
+            files=[f.path for f in w.unit.files],
+            est_tokens=w.unit.est_tokens,
+            status=ExtractStatus.VALID if valid else ExtractStatus.NEEDS_REVIEW,
             extract=extract,
-            facts=facts,
+            facts=w.req.facts,
             errors=errors,
-            attempts=attempts,
-            model=model,
+            attempts=max(1, w.attempts),
+            model=w.model,
             data_class=job.data_class,
+            findings=parser_findings(extract, w.req.facts) if extract is not None and w.model != "stub" else [],
+            reviewed=reviewed,
+            rejected=rejected,
+            batch=w.batches[-1] if w.batches else None,
+            round=w.round,
         )
-        return record, (calls, tokens_in, tokens_out)
+
+
+@dataclass
+class _Work:
+    """One unit through map, validation and review."""
+
+    unit: Unit
+    req: MapRequest
+    model: str
+    extract: UnitExtract | None = None
+    errors: list[str] = field(default_factory=list)
+    attempts: int = 0
+    round: int = 1
+    calls: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    batches: list[str] = field(default_factory=list)
+    audited: int = 0
+    audit_rejected: list[str] = field(default_factory=list)
+
+
+def _salt(lessons: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(lessons)).encode()).hexdigest()[:16] if lessons else ""
+
+
+def _under(path: str, root: str) -> bool:
+    return root in ("", ".") or path == root or path.startswith(root + "/")
 
 
 def _scoped(components, paths: list[str]) -> set[str] | None:
@@ -333,6 +476,66 @@ def _scoped(components, paths: list[str]) -> set[str] | None:
     if not found:
         raise ValueError(f"no component under {', '.join(paths)}")
     return found
+
+
+_PATH_LITERAL = re.compile(rb"""["'`](/[A-Za-z0-9_\-./{}:$]*)""")
+
+
+def _test_literals(entries, inv: RepoInventory, scope: set[str] | None, reader) -> dict[str, set[str]]:
+    """Path-like string literals in each component's test files ("/owners/1", "/api/orders"): the
+    routes its tests call, through MockMvc, a test client or plain HTTP."""
+    out: dict[str, set[str]] = {}
+    for e in entries:
+        if not is_test_path(e.path) or Path(e.path).suffix not in SOURCE_EXTENSIONS or e.size > 200_000:
+            continue
+        comp = component_for_path(e.path, inv.components)
+        name = comp.name if comp else inv.repo
+        if scope is not None and name not in scope:
+            continue
+        found = {m.group(1).decode("utf-8", "replace") for m in _PATH_LITERAL.finditer(reader.read(e.blob_sha))}
+        out.setdefault(name, set()).update(p for p in found if len(p) > 1)
+    return out
+
+
+def route_hit(route: str, literal: str) -> bool:
+    """A test's path literal calls a route: same segments, where a route parameter takes any value
+    ("/owners/{param}" is hit by "/owners/1" and by "/owners/{id}")."""
+    want = normalize_route(route).strip("/").split("/")
+    got = normalize_route(literal).strip("/").split("/")
+    return len(want) == len(got) and all(w == g or w == "{param}" for w, g in zip(want, got, strict=True))
+
+
+def parser_findings(extract, facts: UnitFacts) -> list[str]:
+    """What the model found that the parsers didn't: routes and calls the code shows (validation
+    already checked that) but no parser reported. Each is a parser gap to fix."""
+    routes = {normalize_route(r.path) for r in facts.routes} | {f"{g.service}" for g in facts.grpc_services}
+    targets = {c.target.lower() for c in facts.clients} | {t.name.lower() for t in facts.topics}
+    targets |= {e.table.lower() for e in facts.entities}
+    out = [
+        f"route {ep.method.upper()} {ep.path}"
+        for ep in extract.endpoints
+        if ep.method.upper() != "RPC" and normalize_route(ep.path) not in routes
+    ]
+    out += [
+        f"{c.kind} {c.target}"
+        for c in extract.outbound_calls
+        if c.kind != "other" and c.target.lower() not in targets and not any(c.target.lower() in t for t in targets)
+    ]
+    return out
+
+
+def unit_problems(units: list[Unit], budget: int) -> list[str]:
+    """Run invariants: every file in exactly one unit, and no unit over budget unless it is one file."""
+    problems = []
+    seen: dict[str, str] = {}
+    for u in units:
+        for f in u.files:
+            if f.path in seen:
+                problems.append(f"{f.path} is in units {seen[f.path]} and {u.unit_id}")
+            seen[f.path] = u.unit_id
+        if u.est_tokens > budget and len(u.files) > 1:
+            problems.append(f"unit {u.unit_id} is {u.est_tokens} tokens, over the budget of {budget}")
+    return problems
 
 
 def _test_files(entries, inv: RepoInventory) -> dict[str, int]:
