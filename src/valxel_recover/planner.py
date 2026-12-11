@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import posixpath
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 
@@ -25,6 +26,21 @@ SOURCE_EXTENSIONS = {
     ".cjs": "javascript",
     ".py": "python",
     ".go": "go",
+    ".cs": "csharp",
+    # PL/SQL and T-SQL: packages, procedures, functions, triggers, views and migrations
+    ".sql": "sql",
+    ".pls": "sql",
+    ".plb": "sql",
+    ".pks": "sql",
+    ".pkb": "sql",
+    ".pck": "sql",
+    ".pkg": "sql",
+    ".prc": "sql",
+    ".fnc": "sql",
+    ".trg": "sql",
+    ".vw": "sql",
+    ".tps": "sql",
+    ".tpb": "sql",
 }
 
 SKIP_DIRS = {
@@ -43,9 +59,25 @@ SKIP_DIRS = {
     "venv",
     "coverage",
     "generated",
+    "bin",  # .NET build output
+    "obj",
 }
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "testdata", "e2e", "it"}
-GENERATED_SUFFIXES = (".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.ts", "_grpc.pb.go", ".min.js", ".d.ts", ".gen.go")
+GENERATED_SUFFIXES = (
+    ".pb.go",
+    "_pb2.py",
+    "_pb2_grpc.py",
+    ".pb.ts",
+    "_grpc.pb.go",
+    ".min.js",
+    ".d.ts",
+    ".gen.go",
+    ".Designer.cs",
+    ".g.cs",
+    ".g.i.cs",
+    ".AssemblyInfo.cs",
+    ".AssemblyAttributes.cs",
+)
 
 # Code Recover can't map yet. Reported by extension so unread scripts, SQL and other languages
 # show up in the job instead of vanishing with images and docs.
@@ -88,16 +120,20 @@ def language_of(path: str) -> str | None:
     return SOURCE_EXTENSIONS.get(posixpath.splitext(path)[1].lower())
 
 
+_DOTNET_TEST_PROJECT = re.compile(r"\.(?:Unit|Integration|Functional|Acceptance)?Tests?$")
+
+
 def is_test_path(path: str) -> bool:
     parts = path.split("/")
     name = parts[-1]
-    if any(p.lower() in TEST_DIRS for p in parts[:-1]):
+    if any(p.lower() in TEST_DIRS or _DOTNET_TEST_PROJECT.search(p) for p in parts[:-1]):
         return True
     lower = name.lower()
     return (
         lower.startswith("test_")
         or lower.endswith(("_test.go", "_test.py"))
         or name.endswith(("Test.java", "Tests.java", "IT.java"))  # JUnit and Failsafe naming
+        or name.endswith(("Test.cs", "Tests.cs"))
         or ".test." in lower
         or ".spec." in lower
     )

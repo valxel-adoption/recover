@@ -41,9 +41,9 @@ class GrpcService(BaseModel):
 class Client(BaseModel):
     """An outbound call this code makes."""
 
-    kind: Literal["http", "grpc", "feign", "ejb", "soap"]
+    kind: Literal["http", "grpc", "feign", "ejb", "soap", "procedure"]
     # URL template (may start with ${config.key}), host, gRPC service, Feign client name, EJB name or
-    # JNDI name, SOAP service name or endpoint URL
+    # JNDI name, SOAP service name or endpoint URL, or a stored procedure ("pkg.proc", "dbo.proc")
     target: str
     method: str | None = None
     evidence: Evidence
@@ -159,6 +159,14 @@ class Entity(BaseModel):
     evidence: Evidence
 
 
+class Procedure(BaseModel):
+    """A stored procedure or function the code defines: "pkg.proc" in a PL/SQL package, "dbo.proc" or
+    "proc" in T-SQL. Lower case, as both databases compare unquoted names without case."""
+
+    name: str
+    evidence: Evidence
+
+
 class ConfigKey(BaseModel):
     key: str
     evidence: Evidence
@@ -178,6 +186,7 @@ class UnitFacts(BaseModel):
     exposures: list[Exposure] = []
     config_values: list[ConfigValue] = []
     rewrites: list[Rewrite] = []
+    procedures: list[Procedure] = []
 
     def extend(self, other: UnitFacts) -> None:
         for name in UnitFacts.model_fields:
@@ -323,6 +332,7 @@ class ComponentSummary(BaseModel):
     exposures: list[Exposure] = []
     config_values: list[ConfigValue] = []
     rewrites: list[Rewrite] = []
+    provides_procedures: list[Procedure] = []
     root: str = "."
     role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
     artifacts: list[str] = []
@@ -351,6 +361,7 @@ class EdgeKind(StrEnum):
     FILE = "file"  # SFTP, FTP, file drops
     DIRECTORY = "directory"  # LDAP
     SDK = "sdk"  # a vendor SDK: cloud services, payment processors, SaaS
+    PROCEDURE = "procedure"  # a call into a stored procedure another component defines
 
 
 class ExternalSystem(BaseModel):

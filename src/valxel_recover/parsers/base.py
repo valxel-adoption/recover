@@ -44,6 +44,10 @@ def language(name: str) -> ts.Language:
         import tree_sitter_go as m
 
         return ts.Language(m.language())
+    if name == "csharp":
+        import tree_sitter_c_sharp as m
+
+        return ts.Language(m.language())
     raise KeyError(name)
 
 

@@ -138,12 +138,11 @@ def test_coverage_accounts_for_every_file(tmp_path):
     entries = ls_tree(repo, resolve_commit(repo))
     files = coverage(entries)
     assert files == {
-        "mapped": 1,
+        "mapped": 2,  # main.py, and schema.sql: SQL is read as code now
         "too large": 1,
         "empty": 1,
         "test": 1,
         "vendored or generated": 1,
-        "unread code .sql": 1,
         "unread code .sh": 1,
         "not code": 1,
     }

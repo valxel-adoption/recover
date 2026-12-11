@@ -8,16 +8,18 @@ from ..models import UnitFacts
 from .base import ParserPack
 from .common import contract_facts, is_contract_file
 from .config import config_facts, is_config_file, wsdl_services
+from .csharp import CSharpPack
 from .go import GoPack
 from .java import JavaPack
 from .python import PythonPack
 from .sdk import sdk_facts
+from .sqlcode import SqlPack
 from .typescript import TypeScriptPack
 
 log = logging.getLogger(__name__)
 
 PACKS: dict[str, ParserPack] = {}
-for _pack in (JavaPack(), TypeScriptPack(), PythonPack(), GoPack()):
+for _pack in (JavaPack(), TypeScriptPack(), PythonPack(), GoPack(), CSharpPack(), SqlPack()):
     for _lang in _pack.languages:
         PACKS[_lang] = _pack
 
