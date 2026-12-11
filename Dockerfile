@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # git reads repos at a commit; nothing else is needed at runtime.
 RUN apt-get update \
