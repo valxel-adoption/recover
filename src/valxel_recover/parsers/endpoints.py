@@ -263,3 +263,63 @@ def camel(uri: str, direction: str, evidence: Evidence) -> UnitFacts:
         if ep is not None:
             facts.config_endpoints.append(ep)
     return facts
+
+
+_ADO_HOST_KEYS = ("server", "data source", "datasource", "host", "address", "addr", "network address")
+_ADO_DB_KEYS = ("database", "initial catalog")
+_DESCRIPTOR_PART = {k: re.compile(rf"\({k}\s*=\s*([^)\s]+)\)", re.I) for k in ("HOST", "PORT", "SERVICE_NAME", "SID")}
+
+
+def ado_endpoint(
+    key: str, value: object, evidence: Evidence, profile: str | None = None, provider: str | None = None
+) -> ConfigEndpoint | None:
+    """An ADO.NET connection string ("Server=db1;Database=Orders;User Id=...") as the database it
+    names. Credentials and options are never kept. Oracle descriptors and EZConnect are read too."""
+    if not isinstance(value, str) or "=" not in value:
+        return None
+    parts: dict[str, str] = {}
+    for item in value.split(";"):
+        k, sep, v = item.partition("=")
+        if sep:
+            parts[k.strip().lower()] = v.strip()
+    raw = next((parts[k] for k in _ADO_HOST_KEYS if parts.get(k)), "")
+    name = next((parts[k] for k in _ADO_DB_KEYS if parts.get(k)), None)
+    hint = (provider or "").lower()
+    port: int | None = int(parts["port"]) if parts.get("port", "").isdigit() else None
+    system = "sqlserver"
+    if raw.startswith("(") and (h := _DESCRIPTOR_PART["HOST"].search(raw)):
+        found = {k: m.group(1) for k, rx in _DESCRIPTOR_PART.items() if (m := rx.search(raw))}
+        host, system = h.group(1), "oracle"
+        port = int(found["PORT"]) if found.get("PORT", "").isdigit() else None
+        name = found.get("SERVICE_NAME") or found.get("SID")
+    elif m := re.match(r"^(?://)?([\w.-]+)(?::(\d+))?/([\w.$#-]+)$", raw):  # Oracle EZConnect host:port/service
+        host, port, name, system = m.group(1), int(m.group(2)) if m.group(2) else None, m.group(3), "oracle"
+    else:
+        raw = re.sub(r"^(?:tcp|np|lpc):", "", raw, flags=re.I)
+        host, _, rest = raw.partition(",")
+        host = host.split("\\", 1)[0]  # a named instance: host\INSTANCE
+        port = int(rest) if rest.strip().isdigit() else port
+        if "host" in parts:
+            system = "postgresql"
+    for hint_word, sys_name in (
+        ("oracle", "oracle"),
+        ("npgsql", "postgresql"),
+        ("postgres", "postgresql"),
+        ("mysql", "mysql"),
+    ):
+        if hint_word in hint:
+            system = sys_name
+    if not host or host.lower() in LOOPBACK | {".", "(local)"} or host.lower().startswith("(localdb)"):
+        return None
+    if not _HOSTLIKE.match(host) or (system == "oracle" and not port and "." not in host and "/" not in raw):
+        return None  # a TNS alias or a placeholder: no host to name
+    return ConfigEndpoint(
+        key=key,
+        kind="database",
+        system=system,
+        host=host.lower(),
+        port=port,
+        name=name,
+        evidence=evidence,
+        profile=profile,
+    )

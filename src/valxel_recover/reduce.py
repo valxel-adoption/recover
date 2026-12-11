@@ -101,6 +101,7 @@ def summarize(
             s.exposures += f.exposures
             s.config_values += f.config_values
             s.rewrites += f.rewrites
+            s.provides_procedures += f.procedures
             if rec.extract is not None:
                 s.responsibilities += rec.extract.responsibilities
                 terms.update(t.lower() for t in rec.extract.domain_terms)
@@ -315,6 +316,13 @@ def resolve_runtime(summaries: list[ComponentSummary], facts: Iterable[RuntimeFa
     return out
 
 
+def _proc_names(name: str) -> list[str]:
+    """A procedure's name and its shorter forms, most qualified first: a caller may or may not name
+    the schema ("app.pkg_orders.place", "pkg_orders.place"). A bare name is the last resort."""
+    parts = [p.strip('[]"').lower() for p in name.split(".") if p.strip('[]"')]
+    return [".".join(parts[i:]) for i in range(len(parts))]
+
+
 def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ()) -> SystemGraph:
     ident = {id(s): f"{s.repo}/{s.component}" for s in summaries}
     by_key = {_key(s.component): ident[id(s)] for s in summaries}
@@ -323,8 +331,12 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
     grpc_providers: dict[str, set[str]] = defaultdict(set)
     ejb_providers: dict[str, set[str]] = defaultdict(set)
     soap_providers: dict[str, set[str]] = defaultdict(set)
+    proc_providers: dict[str, set[str]] = defaultdict(set)
     for s in summaries:
         me = ident[id(s)]
+        for p in s.provides_procedures:
+            for name in _proc_names(p.name):
+                proc_providers[name].add(me)
         for g in s.provides_grpc:
             grpc_providers[g.service].add(me)
         for b in s.provides_ejb:
@@ -425,6 +437,16 @@ def join(summaries: list[ComponentSummary], runtime: Iterable[RuntimeFact] = ())
                 if me in providers:
                     continue  # a client of its own service (a shipped stub, a health check)
                 link(me, providers, EdgeKind.GRPC, c.target, ev)
+                continue
+            if c.kind == "procedure":
+                hits: set[str] = set()
+                for name in _proc_names(c.target):  # most qualified first: schema.pkg.proc, pkg.proc, proc
+                    hits = proc_providers.get(name, set())
+                    if hits:
+                        break
+                if me in hits:
+                    continue  # a procedure of its own
+                link(me, hits if len(hits) == 1 else set(), EdgeKind.PROCEDURE, c.target, ev)
                 continue
             if c.kind == "feign":
                 found = by_key.get(_key(c.target))

@@ -48,10 +48,17 @@ old one is forgotten.
 | TypeScript and JavaScript | Express, Fastify and Koa routers, NestJS controllers, axios, fetch, Angular `HttpClient`, gRPC services and clients, kafkajs, `process.env` |
 | Python | FastAPI, Flask and Django routes, SQLAlchemy and Django models, requests, httpx and aiohttp, gRPC servicers and stubs, Kafka, Celery tasks, `os.environ` |
 | Go | net/http, gorilla/mux, gin, echo and chi routes, gRPC servers and clients, net/http clients, `database/sql` and GORM tables, Kafka writers and readers, `os.Getenv` |
+| C# and .NET | ASP.NET Core and Web API controller routes, minimal APIs and route groups, `HttpClient` calls (URLs followed through local variables and fields), gRPC services and clients, WCF service contracts, generated proxies and `ChannelFactory`, Entity Framework tables, raw SQL and stored procedures through ADO.NET, EF Core and Dapper, Kafka, RabbitMQ and Azure Service Bus, `IConfiguration` keys; projects, roles and references from `.csproj`; `appsettings*.json` and `web.config`/`app.config` connection strings, settings and WCF client endpoints |
+| PL/SQL and T-SQL | Packages, procedures, functions, triggers and views a schema defines; the procedures it calls (`pkg.proc(...)`, `EXEC`); tables it reads and writes; database links and linked servers; `UTL_HTTP` and APEX web service calls, `UTL_SMTP`, `UTL_FILE`, Oracle Advanced Queuing |
 | All | `.proto` services and methods, OpenAPI paths, `CREATE TABLE` in SQL migrations |
 
-Other languages (C#, Kotlin, Ruby, ...) are inventoried but not yet parsed or mapped; a call to a
-service written in one shows up as an unresolved call, not a wrong edge.
+Calls into stored procedures from Java (`prepareCall`, `SimpleJdbcCall`, `@Procedure`,
+`@NamedStoredProcedureQuery`) and from C# join to the component whose SQL defines the procedure, as
+`procedure` edges.
+
+Other languages (Kotlin, Ruby, COBOL, ...) are inventoried but not yet parsed or mapped. Each job
+counts their files by extension as `unread code` in `counts.files`; a call to a service written in
+one shows up as an unresolved call, not a wrong edge.
 
 ### J2EE, SOA and config
 

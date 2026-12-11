@@ -19,6 +19,7 @@ defusedxml, since these files come from customer repositories."""
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 
@@ -27,12 +28,20 @@ from defusedxml import ElementTree as SafeET
 
 from ..models import Client, ConfigValue, EjbBean, Evidence, Exposure, Rewrite, Route, SoapService, Topic, UnitFacts
 from ..planner import is_test_path
-from .endpoints import LOOPBACK, camel, endpoint_from
+from .endpoints import LOOPBACK, ado_endpoint, camel, endpoint_from
 from .frontend import base_value, frontend_facts, is_frontend_config
 
 MAX_BYTES = 500_000
-SKIP_PROFILES = {"dev", "local", "test", "tests", "ci", "it", "e2e", "docker", "h2", "mock", "embedded", "unittest"}
-_PROFILE = re.compile(r"^(?:application|bootstrap|values|config)[-_.]([\w-]+)\.(?:ya?ml|properties)$", re.I)
+SKIP_PROFILES = {
+    "dev", "development", "local", "test", "tests", "ci", "it", "e2e", "docker", "h2", "mock", "embedded", "unittest",
+}  # fmt: skip
+_PROFILE = re.compile(
+    r"^(?:(?:application|bootstrap|values|config)[-_.]([\w-]+)\.(?:ya?ml|properties)|appsettings\.([\w-]+)\.json|"
+    r"(?:web|app)\.([\w-]+)\.config)$",
+    re.I,
+)
+_DOTNET_JSON = re.compile(r"^appsettings(?:\.[\w-]+)?\.json$", re.I)
+_DOTNET_XML = re.compile(r"^(?:web|app)(?:\.[\w-]+)?\.config$", re.I)
 _ENV_TEMPLATE = re.compile(r"^\.env\.(example|sample|template|dist|defaults)$", re.I)
 _XML_KINDS = re.compile(
     rb"<(?:\w+:)?(ejb-jar|application|web-app|beans|camelContext|routes|mule|weblogic-ejb-jar|jboss|jboss-ejb3|"
@@ -72,7 +81,8 @@ def _ev(path: str, source: str, needle: str, quote: str | None = None) -> Eviden
 
 def profile_of(path: str) -> str | None:
     m = _PROFILE.match(posixpath.basename(path))
-    return m.group(1).lower() if m else None
+    found = m and next((g for g in m.groups() if g), None)
+    return found.lower() if found else None
 
 
 _BUILD_TOOLING = {".mvn", ".gradle", "gradle", ".github", ".circleci", ".gitlab", ".buildkite", ".idea", ".vscode"}
@@ -99,7 +109,7 @@ def is_config_file(path: str) -> bool:
         return True
     if name.startswith(".env") and not _ENV_TEMPLATE.match(name):
         return False  # .env.local, .env.development, ...
-    if name.endswith((".xml", ".wsdl")):
+    if name.endswith((".xml", ".wsdl")) or _DOTNET_JSON.match(name) or _DOTNET_XML.match(name):
         return True
     if _ENV_TEMPLATE.match(name):
         return True
@@ -123,6 +133,10 @@ def config_facts(path: str, raw: bytes) -> UnitFacts:
     try:
         if is_frontend_config(path):
             return frontend_facts(path, source)
+        if _DOTNET_JSON.match(posixpath.basename(lower)):
+            return _appsettings(path, source)
+        if _DOTNET_XML.match(posixpath.basename(lower)):
+            return _dotnet_config(path, source)
         if lower.endswith(".wsdl") or (lower.endswith(".xml") and _XML_KINDS.search(raw[:5000])):
             return _xml(path, source)
         if lower.endswith((".yml", ".yaml")):
@@ -132,6 +146,66 @@ def config_facts(path: str, raw: bytes) -> UnitFacts:
     except Exception:  # a malformed file yields no facts, never a failed job
         return UnitFacts()
     return UnitFacts()
+
+
+# --- .NET: appsettings.json, web.config and app.config -----------------------------------------------
+
+
+def _appsettings(path: str, source: str) -> UnitFacts:
+    """ASP.NET Core settings: connection strings, and URLs anywhere else in the file. Keys are written
+    the way .NET code reads them ("Services:Inventory")."""
+    facts = UnitFacts()
+    doc = json.loads(source)
+    if not isinstance(doc, dict):
+        return facts
+    profile = profile_of(path)
+    for key, value in _flatten(doc).items():
+        dotnet_key = key.replace(".", ":")
+        last = key.rsplit(".", 1)[-1]
+        ev = _ev(path, source, f'"{last}"', dotnet_key)
+        if key.lower().startswith("connectionstrings."):
+            if ep := ado_endpoint(dotnet_key, value, ev, profile):
+                facts.config_endpoints.append(ep)
+            continue
+        base_value(dotnet_key, value, ev, facts, profile)
+    return facts
+
+
+def _dotnet_config(path: str, source: str) -> UnitFacts:
+    """.NET Framework config: connectionStrings, appSettings, and WCF client endpoints. A service's own
+    WCF endpoints (system.serviceModel/services) are where it listens, so they are skipped."""
+    facts = UnitFacts()
+    root = SafeET.fromstring(source.encode("utf-8"), forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    if _local(root.tag) != "configuration":
+        return facts
+    profile = profile_of(path)
+    for section in root:
+        tag = _local(section.tag)
+        if tag == "connectionStrings":
+            for add in section:
+                name, value = add.get("name"), add.get("connectionString")
+                if _local(add.tag) == "add" and name and value:
+                    ev = _ev(path, source, f'name="{name}"', name)
+                    if ep := ado_endpoint(name, value, ev, profile, add.get("providerName")):
+                        facts.config_endpoints.append(ep)
+        elif tag == "appSettings":
+            for add in section:
+                key, value = add.get("key"), add.get("value")
+                if _local(add.tag) == "add" and key and value:
+                    base_value(key, value, _ev(path, source, f'key="{key}"', key), facts, profile)
+        elif tag == "system.serviceModel":
+            for client in (c for c in section if _local(c.tag) == "client"):
+                for ep_el in client:
+                    address, contract = ep_el.get("address"), ep_el.get("contract") or ""
+                    key = ep_el.get("name") or contract
+                    if _local(ep_el.tag) != "endpoint" or not address:
+                        continue
+                    ev = _ev(path, source, f'address="{address}"', key)
+                    if ep := endpoint_from(key, address, ev, profile):
+                        facts.config_endpoints.append(
+                            ep.model_copy(update={"kind": "soap"}) if ep.kind == "http" else ep
+                        )
+    return facts
 
 
 # --- YAML, properties, .env -----------------------------------------------------------------------

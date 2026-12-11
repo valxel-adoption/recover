@@ -116,3 +116,34 @@ def test_build_modules_are_components_when_nothing_else_marks_them(tmp_path):
         ("web", "build"),
         ("worker", "dockerfile"),
     ]
+
+
+def test_coverage_accounts_for_every_file(tmp_path):
+    from valxel_recover.planner import coverage
+
+    repo = make_repo(
+        tmp_path,
+        "r",
+        {
+            "app/main.py": "x = 1\n",
+            "app/big.py": "x = 1\n" * 40_000,
+            "app/empty.py": "",
+            "tests/test_main.py": "def test(): pass\n",
+            "vendor/lib.py": "y = 1\n",
+            "db/schema.sql": "create table t (id int);\n",
+            "ops/deploy.sh": "echo hi\n",
+            "README.md": "# r\n",
+        },
+    )
+    entries = ls_tree(repo, resolve_commit(repo))
+    files = coverage(entries)
+    assert files == {
+        "mapped": 2,  # main.py, and schema.sql: SQL is read as code now
+        "too large": 1,
+        "empty": 1,
+        "test": 1,
+        "vendored or generated": 1,
+        "unread code .sh": 1,
+        "not code": 1,
+    }
+    assert sum(files.values()) == len(entries)

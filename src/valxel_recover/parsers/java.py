@@ -159,8 +159,18 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
                         )
 
 
+_JDBC_CALL = re.compile(r"\bcall\s+([A-Za-z_][\w$#.]*)", re.I)
+
+
+def _procedure_call(path: str, node: ts.Node, name: str, facts: UnitFacts) -> None:
+    facts.clients.append(Client(kind="procedure", target=name, evidence=evidence(path, node)))
+
+
 def _entity(path: str, cls: ts.Node, facts: UnitFacts) -> None:
     anns = annotations(cls)
+    if "NamedStoredProcedureQuery" in anns:
+        for proc in annotation_args(anns["NamedStoredProcedureQuery"]).get("procedureName", []):
+            _procedure_call(path, anns["NamedStoredProcedureQuery"], proc, facts)
     if "Entity" not in anns and "Document" not in anns:
         return
     name = text(cls.child_by_field_name("name"))
@@ -335,6 +345,10 @@ def _listeners(path: str, method: ts.Node, facts: UnitFacts) -> None:
                 facts.topics.append(
                     Topic(name=topic, direction="consume", system=system, evidence=evidence(path, anns[name]))
                 )
+    if "Procedure" in anns:  # Spring Data JPA
+        args = annotation_args(anns["Procedure"])
+        for proc in (args.get("procedureName") or args.get("value") or args.get("name") or [])[:1]:
+            _procedure_call(path, anns["Procedure"], proc, facts)
     if "Value" in anns:
         for raw in annotation_args(anns["Value"], normalize=False).get("value", []):
             for m in _PLACEHOLDER.finditer(raw):
@@ -425,6 +439,14 @@ def _invocation(path: str, call: ts.Node, facts: UnitFacts, bindings: dict[str, 
 
     if name == "lookup" and first_str:
         _jndi(path, call, first_str, facts)
+        return
+    raw_first = unquote(text(first), normalize=False) if first is not None and first.type == "string_literal" else None
+    if name == "prepareCall" and raw_first and (m := _JDBC_CALL.search(raw_first)):  # "{call pkg.proc(?)}"
+        _procedure_call(path, call, m.group(1), facts)
+        return
+    if name in ("withProcedureName", "withFunctionName", "createStoredProcedureQuery") and first_str:
+        catalog = re.search(r'withCatalogName\(\s*"([^"]+)"', text(call.child_by_field_name("object")))
+        _procedure_call(path, call, f"{catalog.group(1)}.{first_str}" if catalog else first_str, facts)
         return
     if name in _JMS_SEND and "jms" in obj and first_str:
         facts.topics.append(Topic(name=first_str, direction="produce", system="jms", evidence=ev))
