@@ -1,0 +1,39 @@
+id: ts-cart
+status: proposed
+files:
+  src/cart/routes.ts: |
+    import express from "express";
+    import axios from "axios";
+    import { Kafka } from "kafkajs";
+
+    const router = express.Router();
+    const MAX_QUANTITY = 10;
+    const producer = new Kafka({ brokers: ["kafka:9092"] }).producer();
+
+    router.post("/cart/:userId/items", async (req, res) => {
+      const { sku, quantity } = req.body;
+      if (quantity < 1 || quantity > MAX_QUANTITY) {
+        return res.status(400).send("quantity must be 1 to 10");
+      }
+      const stock = await axios.get(`http://inventory/stock/${sku}`);
+      if (stock.data.available < quantity) {
+        return res.status(409).send("not enough stock");
+      }
+      await producer.send({ topic: "cart-updated", messages: [{ value: req.params.userId }] });
+      res.status(201).end();
+    });
+
+    router.delete("/cart/:userId", async (req, res) => {
+      res.status(204).end();
+    });
+
+    export default router;
+expect:
+  endpoints: ["POST /cart/{param}/items", "DELETE /cart/{param}"]
+  outbound_calls: ["http http://inventory/stock/{param}", "topic cart-updated"]
+  decisions:
+    - {file: src/cart/routes.ts, quote: "quantity > MAX_QUANTITY"}
+    - {file: src/cart/routes.ts, quote: "stock.data.available < quantity"}
+  risks:
+    - {file: src/cart/routes.ts, quote: 'router.delete("/cart/:userId"'}
+  capabilities: ["Add an item to the cart", "Empty the cart"]

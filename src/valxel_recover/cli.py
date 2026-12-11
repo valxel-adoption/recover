@@ -6,6 +6,13 @@ valxel-recover estate --store .recover                         # what the estate
 valxel-recover estate --store .recover --forget org/old-repo   # take a retired repo out
 valxel-recover catalog --store .recover --out drafts --prefix acme-   # draft domain maps and catalogs
 valxel-recover ready acme-orders/api --store .recover --catalog catalog.yaml   # readiness check
+valxel-recover run https://github.com/org/repo --live --batch --review   # batches, reviewer
+valxel-recover manifest JOB --store .recover                   # every unit a job covered
+valxel-recover findings --store .recover                       # parser gaps: model-found, runtime-only
+valxel-recover levels --store .recover --domain payments       # which levels the record supports
+valxel-recover plan --store .recover --domain payments --program pay-2027 --out ../estate-governance
+valxel-recover eval --live --confirmed-only --min-recall 0.8   # score a prompt and model on the eval set
+valxel-recover feedback lessons --governance ../payments-governance --repo acme-payments/ledger
 valxel-recover serve --store /var/lib/recover                  # the jobs API
 valxel-recover mcp --store /var/lib/recover                    # MCP tools over stdio
 """
@@ -18,10 +25,11 @@ import logging
 import sys
 from pathlib import Path
 
-from . import catalog, queries, readiness
+from . import catalog, evals, feedback, levels, planning, queries, readiness
 from .extract import ExtractionClient, GatewayClient, StubClient
 from .jobs import Runner, new_job
 from .models import RepoScope, RuntimeFact
+from .review import GatewayReviewer, StubReviewer
 from .store import FileStore, InMemoryStore, Store
 
 
@@ -31,6 +39,12 @@ def _store(path: str | None) -> Store:
 
 def _client(live: bool, job_labels: dict[str, str] | None = None) -> ExtractionClient:
     return GatewayClient(labels=job_labels) if live else StubClient()
+
+
+def _yaml(path: str | None) -> dict | None:
+    import yaml
+
+    return yaml.safe_load(Path(path).read_text()) if path else None
 
 
 def _summary(store: Store, job_id: str) -> dict:
@@ -76,6 +90,57 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.add_argument("--repo-workers", type=int, default=3, help="repos recovered at once")
     run.add_argument("--max-in-flight", type=int, default=16, help="model calls in flight at once, across repos")
+    run.add_argument("--batch", action="store_true", help="map as Message Batches through the gateway, in rounds")
+    run.add_argument("--batch-min", type=int, default=20, help="a round with fewer units than this goes live")
+    run.add_argument("--review", action="store_true", help="check rules and decisions with the claim reviewer")
+    run.add_argument("--audit-rate", type=float, default=0.0, help="share of accepted units to audit (0 to 1)")
+    run.add_argument("--feedback", help="a governance checkout whose feedback/ holds owners' corrections")
+    run.add_argument("--prefix", default="", help="enterprise prefix, for finding a repo's domain")
+    run.add_argument("--overrides", help="YAML mapping repo -> domain")
+
+    man = sub.add_parser("manifest", help="every unit a job covered, with its outcome")
+    man.add_argument("job")
+    man.add_argument("--store", required=True)
+
+    fnd = sub.add_parser("findings", help="parser gaps: what the model found and parsers missed; runtime-only edges")
+    fnd.add_argument("--store", required=True)
+
+    lv = sub.add_parser("levels", help="which conformance levels each domain's record supports")
+    lv.add_argument("--store", required=True)
+    lv.add_argument("--domain")
+    lv.add_argument("--prefix", default="")
+    lv.add_argument("--overrides", help="YAML mapping repo -> domain")
+
+    pl = sub.add_parser("plan", help="draft a program: scored capabilities in order, as work packages")
+    pl.add_argument("--store", required=True)
+    pl.add_argument("--domain", required=True)
+    pl.add_argument("--program", required=True)
+    pl.add_argument("--out", required=True, help="writes programs/<id>/ here (an estate-governance checkout)")
+    pl.add_argument("--path", choices=["rebuild", "raise"], default="rebuild")
+    pl.add_argument("--level", default="L2", help="for --path raise: the level to reach")
+    pl.add_argument("--strategy", choices=["outside-in", "bottom-up"], help="default: proposed from the graph")
+    pl.add_argument("--values", help="YAML mapping capability id -> business value 1 to 5 (owners' input)")
+    pl.add_argument("--firm", type=int, default=5, help="packages fully specified; the rest is an outline")
+    pl.add_argument("--prefix", default="")
+    pl.add_argument("--overrides", help="YAML mapping repo -> domain")
+
+    ev = sub.add_parser("eval", help="score the map prompt and model on the labelled eval set")
+    ev.add_argument("--cases", default="evals/cases")
+    ev.add_argument("--live", action="store_true")
+    ev.add_argument("--confirmed-only", action="store_true", help="only cases a person has confirmed")
+    ev.add_argument("--min-recall", type=float, default=0.0)
+    ev.add_argument("--min-precision", type=float, default=0.0)
+
+    fb = sub.add_parser("feedback", help="owners' corrections: lessons for the prompt, cases for the eval set")
+    fb_sub = fb.add_subparsers(dest="action", required=True)
+    fl = fb_sub.add_parser("lessons", help="the lessons a repo's map prompt would carry")
+    fl.add_argument("--governance", required=True)
+    fl.add_argument("--repo", required=True)
+    fl.add_argument("--domain", help="default: from the repo name, as the catalog finds it")
+    fx = fb_sub.add_parser("export-evals", help="write eval cases from corrections")
+    fx.add_argument("--governance", required=True)
+    fx.add_argument("--source", action="append", default=[], help="REPO=PATH of a local checkout (repeatable)")
+    fx.add_argument("--out", default="evals/cases")
 
     est = sub.add_parser("estate", help="print what the estate graph covers")
     est.add_argument("--store", required=True)
@@ -90,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     cat.add_argument(
         "--domains-from-owners", action="store_true", help="use each directory's CODEOWNERS team as its domain"
     )
+    cat.add_argument("--compose", action="store_true", help="propose capabilities that span components (live)")
 
     ready = sub.add_parser("ready", help="check whether a repo is ready for the tool to change it")
     ready.add_argument("repo")
@@ -107,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mcp = sub.add_parser("mcp", help="serve the read-only MCP tools over stdio")
     mcp.add_argument("--store", required=True)
+    mcp.add_argument("--programs", help="an estate-governance checkout, for the plan and package tools")
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
@@ -121,12 +188,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.runtime:
             runtime = [RuntimeFact.model_validate(x) for x in json.loads(Path(args.runtime).read_text())]
         job = new_job(scope, args.data_class)
+        lessons = None
+        if args.feedback:
+            records = feedback.load(Path(args.feedback))
+            over = _yaml(args.overrides)
+
+            def lessons(repo: str) -> list[str]:
+                return feedback.lessons_for(records, repo, catalog.domain_of(repo, args.prefix, over))
+
+        reviewer = None
+        if args.review:
+            reviewer = GatewayReviewer(labels={"job": job.job_id}) if args.live else StubReviewer()
         runner = Runner(
             store,
             _client(args.live, {"job": job.job_id}),
             workers=args.workers,
             repo_workers=args.repo_workers,
             max_in_flight=args.max_in_flight,
+            batch=args.batch,
+            batch_min=args.batch_min,
+            reviewer=reviewer,
+            audit_rate=args.audit_rate,
+            lessons=lessons,
         )
         runner.run(job, runtime)
         json.dump(_summary(store, job.job_id), sys.stdout, indent=1)
@@ -154,6 +237,17 @@ def main(argv: list[str] | None = None) -> int:
             for f in sorted((Path(args.existing) / "catalogs").glob("*.yaml")):
                 existing[f.stem] = yaml.safe_load(f.read_text()) or {}
         overrides = yaml.safe_load(Path(args.overrides).read_text()) if args.overrides else None
+        composites = None
+        if args.compose:
+            from .compose import GatewayComposer, compose_domains
+
+            composites = compose_domains(
+                queries.estate_graph(_store(args.store)),
+                GatewayComposer(),
+                args.prefix,
+                overrides,
+                args.domains_from_owners,
+            )
         try:
             result = catalog.draft(
                 _store(args.store),
@@ -161,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
                 overrides=overrides,
                 existing=existing,
                 owners_as_domains=args.domains_from_owners,
+                composites=composites,
             )
         except queries.NotFound as exc:
             print(str(exc), file=sys.stderr)
@@ -198,6 +293,62 @@ def main(argv: list[str] | None = None) -> int:
         print()
         return 0 if report["ready"] else 3
 
+    if args.command in ("manifest", "findings", "levels", "plan"):
+        store = _store(args.store)
+        try:
+            if args.command == "manifest":
+                result = queries.job_manifest(store, args.job)
+            elif args.command == "findings":
+                result = queries.findings(store)
+            elif args.command == "levels":
+                result = levels.level_report(store, args.domain, args.prefix, _yaml(args.overrides))
+            else:
+                drafted = planning.plan(
+                    store,
+                    args.domain,
+                    args.program,
+                    path=args.path,
+                    level=args.level,
+                    strategy=args.strategy,
+                    values=_yaml(args.values),
+                    prefix=args.prefix,
+                    overrides=_yaml(args.overrides),
+                    firm=args.firm,
+                )
+                root = planning.write_program(drafted, Path(args.out))
+                result = {"written": str(root), "packages": [p["id"] for p in drafted["packages"]]}
+        except queries.NotFound as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        json.dump(result, sys.stdout, indent=1, default=str)
+        print()
+        return 0
+
+    if args.command == "eval":
+        cases = evals.load_cases(Path(args.cases), args.confirmed_only)
+        if not cases:
+            print(f"no cases in {args.cases}", file=sys.stderr)
+            return 1
+        report = evals.run(_client(args.live, {"stage": "eval"}), cases)
+        json.dump(report, sys.stdout, indent=1)
+        print()
+        short = evals.below(report, args.min_recall, args.min_precision)
+        for line in short:
+            print(f"below the gate: {line}", file=sys.stderr)
+        return 4 if short else 0
+
+    if args.command == "feedback":
+        records = feedback.load(Path(args.governance))
+        if args.action == "lessons":
+            domain = args.domain or catalog.domain_of(args.repo)
+            json.dump(feedback.lessons_for(records, args.repo, domain), sys.stdout, indent=1)
+        else:
+            sources = dict(s.split("=", 1) for s in args.source)
+            written = feedback.export_evals(records, {k: Path(v) for k, v in sources.items()}, Path(args.out))
+            json.dump([str(p) for p in written], sys.stdout, indent=1)
+        print()
+        return 0
+
     if args.command == "serve":
         import uvicorn
 
@@ -211,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp":
         from .mcp_server import build_server
 
-        build_server(_store(args.store)).run()
+        build_server(_store(args.store), Path(args.programs) if args.programs else None).run()
         return 0
     return 2
 

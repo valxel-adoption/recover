@@ -150,9 +150,11 @@ def estimate_tokens(size_bytes: int) -> int:
     return max(1, size_bytes // 4)
 
 
-def cache_key(repo: str, unit_id: str, blob_shas: Iterable[str]) -> str:
+def cache_key(repo: str, unit_id: str, blob_shas: Iterable[str], salt: str = "") -> str:
+    """`salt` changes when what the prompt carries for the unit changes (owners' lessons), so those
+    units are mapped again and the rest are not."""
     h = hashlib.sha256()
-    for part in (repo, unit_id, SCHEMA_VERSION, PROMPT_VERSION, PARSER_VERSION, *sorted(blob_shas)):
+    for part in (repo, unit_id, SCHEMA_VERSION, PROMPT_VERSION, PARSER_VERSION, salt, *sorted(blob_shas)):
         h.update(part.encode())
         h.update(b"\0")
     return h.hexdigest()
@@ -195,6 +197,7 @@ def plan_units(
     entries: Iterable[TreeEntry],
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     include_tests: bool = False,
+    salt: str = "",
 ) -> list[Unit]:
     """Group source files into units: one directory and one language at a time, split when a
     directory's files exceed the token budget. A file larger than the budget is a unit on its own."""
@@ -223,7 +226,7 @@ def plan_units(
                     language=lang,
                     files=batch,
                     est_tokens=sum(estimate_tokens(f.size) for f in batch),
-                    cache_key=cache_key(repo, unit_id, (f.blob_sha for f in batch)),
+                    cache_key=cache_key(repo, unit_id, (f.blob_sha for f in batch), salt),
                 )
             )
     return units

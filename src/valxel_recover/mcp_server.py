@@ -5,13 +5,39 @@ calls on a person's or a pipeline's behalf."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
-from . import queries, readiness
+from . import levels, planning, queries, readiness
 from .store import Store
 
 
-def build_server(store: Store) -> Any:
+def capabilities(store: Store, target: str) -> dict[str, Any]:
+    """A component's capabilities, or a domain's (components whose domain is `target`)."""
+    from .catalog import domain_for
+
+    graph = queries.estate_graph(store)
+    out = []
+    for c in graph.components:
+        ident = f"{c.repo}/{c.component}"
+        if target in (ident, c.component, domain_for(c)):
+            out += [
+                {
+                    "id": k.id,
+                    "name": k.name,
+                    "description": k.description,
+                    "uses": k.uses,
+                    "source": k.source,
+                    "evidence": [f"{e.path}:{e.line}" for e in k.evidence[:3]],
+                }
+                for k in c.capabilities
+            ]
+    if not out:
+        raise queries.NotFound(f"no capabilities recorded for {target}")
+    return {"target": target, "capabilities": out}
+
+
+def build_server(store: Store, programs: Path | None = None) -> Any:
     from mcp.server.mcpserver import MCPServer  # optional dependency: pip install valxel-recover[service]
     from mcp.types import ToolAnnotations
 
@@ -73,5 +99,50 @@ def build_server(store: Store) -> Any:
         """Whether a repo has been recovered (conformance level L0), at which commit, and how many
         units still need a person's review."""
         return answer(queries.repo_status, repo)
+
+    @mcp.tool(annotations=read_only)
+    def list_capabilities(target: str) -> str:
+        """What a component or a domain does, in business terms: its capabilities, what realises each
+        (routes, topics, tables) and the evidence. `source: routes` marks a placeholder from an
+        offline run, not a confirmed capability."""
+        return answer(capabilities, target)
+
+    @mcp.tool(annotations=read_only)
+    def level_report(domain: str = "") -> str:
+        """Which conformance levels (L0 to L3, and a rebuild) each domain's recovered record supports,
+        what the record still lacks for each, and the controls a level needs that the code doesn't
+        have yet. A domain's level is its lowest component's."""
+        return answer(lambda st: levels.level_report(st, domain or None))
+
+    def program(fn: Any, *args: Any) -> str:
+        if programs is None:
+            return json.dumps({"error": "this server was started without --programs"})
+        try:
+            return json.dumps(fn(programs, *args), indent=1, default=str)
+        except queries.NotFound as exc:
+            return json.dumps({"error": str(exc)})
+
+    @mcp.tool(annotations=read_only)
+    def plan(program_id: str) -> str:
+        """A program's approved plan: its strategy, packages in order, scores and status."""
+        return program(lambda root, p: planning.load_program(root, p)["plan"], program_id)
+
+    @mcp.tool(annotations=read_only)
+    def next_packages(program_id: str, domain: str = "") -> str:
+        """Packages released to the tool whose dependencies are done: what can start now."""
+        return program(planning.next_packages, program_id, domain or None)
+
+    @mcp.tool(annotations=read_only)
+    def package(program_id: str, package_id: str) -> str:
+        """One work package in full: scope, contracts to keep and their consumers, test doubles,
+        readiness checks, acceptance and rollout, with scores and the signals behind them."""
+
+        def one(root: Path, p: str, k: str) -> Any:
+            pkgs = planning.load_program(root, p)["packages"]
+            if k not in pkgs:
+                raise queries.NotFound(f"no package {k} in {p}")
+            return pkgs[k]
+
+        return program(one, program_id, package_id)
 
     return mcp

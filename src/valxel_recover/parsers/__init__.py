@@ -34,6 +34,7 @@ def facts_for(path: str, language: str, source: bytes) -> UnitFacts:
             facts = pack.facts(path, source)
         except Exception:  # a grammar edge case must not stop a whole job
             log.warning("parser pack %s failed on %s", language, path, exc_info=True)
+            facts.parse_errors.append(path)
     facts.extend(sdk_facts(path, language, source))
     return facts
 

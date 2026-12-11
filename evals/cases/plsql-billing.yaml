@@ -1,0 +1,38 @@
+id: plsql-billing
+status: proposed
+files:
+  db/pkg_billing.pkb: |
+    CREATE OR REPLACE PACKAGE BODY pkg_billing AS
+      c_grace_days CONSTANT PLS_INTEGER := 30;
+      c_fee_rate   CONSTANT NUMBER := 0.015;
+      c_fee_cap    CONSTANT NUMBER := 250;
+
+      PROCEDURE apply_late_fees(p_run_date IN DATE) IS
+      BEGIN
+        FOR inv IN (SELECT id, balance, due_date FROM invoices WHERE status = 'OPEN') LOOP
+          IF p_run_date - inv.due_date > c_grace_days THEN
+            UPDATE invoices
+               SET fee = LEAST(inv.balance * c_fee_rate, c_fee_cap)
+             WHERE id = inv.id;
+            pkg_notify.send_reminder(inv.id);
+          END IF;
+        END LOOP;
+        COMMIT;
+      END apply_late_fees;
+
+      FUNCTION balance(p_account IN NUMBER) RETURN NUMBER IS
+        l_total NUMBER;
+      BEGIN
+        SELECT NVL(SUM(balance + fee), 0) INTO l_total FROM invoices WHERE account_id = p_account;
+        RETURN l_total;
+      END balance;
+    END pkg_billing;
+expect:
+  endpoints: []
+  outbound_calls: ["table invoices", "procedure pkg_notify.send_reminder"]
+  decisions:
+    - {file: db/pkg_billing.pkb, quote: "IF p_run_date - inv.due_date > c_grace_days THEN"}
+    - {file: db/pkg_billing.pkb, quote: "LEAST(inv.balance * c_fee_rate, c_fee_cap)"}
+  risks:
+    - {file: db/pkg_billing.pkb, quote: "COMMIT;"}
+  capabilities: ["Apply late fees to overdue invoices", "Report an account balance"]

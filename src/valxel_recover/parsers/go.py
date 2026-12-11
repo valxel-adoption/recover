@@ -9,7 +9,7 @@ import tree_sitter as ts
 
 from ..models import Client, ConfigKey, Entity, GrpcService, Route, Topic, UnitFacts
 from .base import evidence, looks_like_route, looks_like_url, parse, text, unquote, walk
-from .sql import tables_in
+from .sql import table_access
 
 STRING_TYPES = ("interpreted_string_literal", "raw_string_literal")
 ROUTE_FUNCS = {
@@ -123,8 +123,8 @@ def _call(path: str, call: ts.Node, facts: UnitFacts) -> None:
     if name in SQL_FUNCS:
         query = next((s for a in args if (s := _string(a))), None)
         if query:
-            for table in tables_in(query):
-                facts.entities.append(Entity(name=table, table=table, evidence=evidence(path, call)))
+            for table, access in table_access(query):
+                facts.entities.append(Entity(name=table, table=table, access=access, evidence=evidence(path, call)))
         return
     if pkg == "os" and name in ("Getenv", "LookupEnv") and first:
         facts.config_keys.append(ConfigKey(key=first, evidence=evidence(path, call)))

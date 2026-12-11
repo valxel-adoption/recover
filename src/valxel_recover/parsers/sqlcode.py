@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-from ..models import Client, Entity, Evidence, Procedure, SdkUse, Topic, UnitFacts
+from ..models import Client, Entity, Evidence, Procedure, Schedule, SdkUse, Topic, UnitFacts
 
 # Strings, comments, and SQL*Plus remarks and prompts (free text, often with apostrophes).
 _LEXEMES = re.compile(
@@ -70,6 +70,8 @@ _HTTP = re.compile(
     re.I,
 )
 _AQ = re.compile(r"\bDBMS_AQ\s*\.\s*(ENQUEUE|DEQUEUE)\s*\(\s*(?:queue_name\s*=>\s*)?'([^']+)'", re.I)
+_SCHEDULER = re.compile(r"\bDBMS_SCHEDULER\s*\.\s*CREATE_JOB\s*\((.*?)\)\s*;", re.I | re.S)
+_DBMS_JOB = re.compile(r"\bDBMS_JOB\s*\.\s*SUBMIT\s*\((.*?)\)\s*;", re.I | re.S)
 _PACKAGES_OUT = {"utl_smtp": ("smtp", "mail"), "utl_mail": ("smtp", "mail"), "utl_file": ("utl-file", "file")}
 _PACKAGE_USE = re.compile(r"\b(UTL_SMTP|UTL_MAIL|UTL_FILE)\s*\.", re.I)
 
@@ -144,7 +146,7 @@ def _definitions(f: _File, masked: str, facts: UnitFacts) -> None:
 
 def _tables(f: _File, masked: str, facts: UnitFacts) -> None:
     ctes = {m.group(1).lower() for m in _CTE.finditer(masked)}
-    seen = {e.table for e in facts.entities}
+    seen = {(e.table, e.access) for e in facts.entities}
     for m in _DML.finditer(masked):
         verb = re.sub(r"\s+", " ", m.group(1)).upper()
         after = masked[m.end() : m.end() + 40]
@@ -174,9 +176,10 @@ def _tables(f: _File, masked: str, facts: UnitFacts) -> None:
             remote = link.strip().lstrip("@").strip().lower() if link else parts[0]
             facts.sdk_uses.append(SdkUse(system=f"dblink:{remote}", kind="database", evidence=f.ev(m.start())))
             continue
-        if table not in seen:
-            seen.add(table)
-            facts.entities.append(Entity(name=table, table=table, evidence=f.ev(m.start(2))))
+        access = "read" if verb in ("FROM", "JOIN") else "write"
+        if (table, access) not in seen:
+            seen.add((table, access))
+            facts.entities.append(Entity(name=table, table=table, access=access, evidence=f.ev(m.start(2))))
 
 
 def _calls(f: _File, masked: str, facts: UnitFacts) -> None:
@@ -212,6 +215,27 @@ def _outside(f: _File, code: str, facts: UnitFacts) -> None:
     for m in _AQ.finditer(code):
         direction = "produce" if m.group(1).upper() == "ENQUEUE" else "consume"
         facts.topics.append(Topic(name=m.group(2), direction=direction, system="oracle-aq", evidence=f.ev(m.start())))
+    for m in _SCHEDULER.finditer(code):
+        args = m.group(1)
+        name = re.search(r"job_name\s*=>\s*'([^']+)'", args, re.I)
+        every = re.search(r"repeat_interval\s*=>\s*'([^']+)'", args, re.I)
+        what = re.search(r"job_action\s*=>\s*'([^']+)'", args, re.I)
+        facts.schedules.append(
+            Schedule(
+                name=(name.group(1) if name else what.group(1) if what else "scheduler job").lower(),
+                trigger=every.group(1) if every else "once",
+                evidence=f.ev(m.start()),
+            )
+        )
+    for m in _DBMS_JOB.finditer(code):
+        strings = re.findall(r"'((?:[^']|'')*)'", m.group(1))
+        facts.schedules.append(
+            Schedule(
+                name=(strings[0] if strings else "dbms_job").strip().rstrip(";").lower()[:120],
+                trigger=f"interval {strings[-1]}" if len(strings) > 1 else "once",
+                evidence=f.ev(m.start()),
+            )
+        )
     used: set[str] = set()
     for m in _PACKAGE_USE.finditer(code):
         system, kind = _PACKAGES_OUT[m.group(1).lower()]

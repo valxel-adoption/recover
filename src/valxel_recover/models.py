@@ -29,6 +29,9 @@ class Route(BaseModel):
     path: str
     framework: str
     handler: str | None = None
+    # Who may call it, as the code says: "authenticated", "anonymous", "roles: admin, ops", "policy: X".
+    # None when the code says nothing at the route or its class (a global filter may still apply).
+    auth: str | None = None
     evidence: Evidence
 
 
@@ -79,10 +82,12 @@ class SoapService(BaseModel):
 
 
 class SdkUse(BaseModel):
-    """A vendor SDK or protocol library that talks to a system outside the estate."""
+    """A vendor SDK or protocol library that talks to a system outside the estate. Feature-flag and
+    telemetry SDKs are recorded on the component (they say what delivery the code is ready for) and
+    don't become external systems."""
 
-    system: str  # "aws-s3", "stripe", "ibm-mq", "smtp", ...
-    kind: Literal["sdk", "messaging", "mail", "file", "directory", "database"]
+    system: str  # "aws-s3", "stripe", "ibm-mq", "smtp", "launchdarkly", "opentelemetry", ...
+    kind: Literal["sdk", "messaging", "mail", "file", "directory", "database", "flags", "telemetry"]
     evidence: Evidence
 
 
@@ -156,6 +161,16 @@ class Entity(BaseModel):
 
     name: str
     table: str
+    access: Literal["read", "write"] | None = None  # from the SQL verb; None when an ORM hides it
+    evidence: Evidence
+
+
+class Schedule(BaseModel):
+    """Work that runs on a timer rather than on a request: a cron expression, a fixed rate, a database
+    scheduler job, a Kubernetes CronJob, or a hosted background loop."""
+
+    name: str
+    trigger: str  # "cron 0 2 * * *", "every 5000 ms", "FREQ=DAILY;BYHOUR=2", "background service"
     evidence: Evidence
 
 
@@ -187,6 +202,8 @@ class UnitFacts(BaseModel):
     config_values: list[ConfigValue] = []
     rewrites: list[Rewrite] = []
     procedures: list[Procedure] = []
+    schedules: list[Schedule] = []
+    parse_errors: list[str] = []  # files a parser pack failed on
 
     def extend(self, other: UnitFacts) -> None:
         for name in UnitFacts.model_fields:
@@ -271,9 +288,19 @@ class ExtractEndpoint(BaseModel):
     evidence: Evidence
 
 
+class ExtractCapability(BaseModel):
+    """Something the business relies on this code to do: "adjudicate a claim", "price a policy". It
+    names the endpoints, topics and tables that realise it, as the unit's own record lists them."""
+
+    name: str
+    description: str
+    uses: list[str] = []
+    evidence: list[Evidence] = Field(min_length=1)
+
+
 class ExtractCall(BaseModel):
     target: str
-    kind: Literal["http", "grpc", "topic", "table", "other"]
+    kind: Literal["http", "grpc", "topic", "table", "procedure", "other"]
     purpose: str
     evidence: Evidence
 
@@ -288,6 +315,7 @@ class UnitExtract(BaseModel):
     config_keys: list[str] = []
     decisions: list[Claim] = []
     risks: list[Claim] = []
+    capabilities: list[ExtractCapability] = []
 
 
 class ExtractStatus(StrEnum):
@@ -300,6 +328,8 @@ class ExtractRecord(BaseModel):
     cache_key: str
     repo: str
     unit_id: str
+    files: list[str] = []
+    est_tokens: int = 0
     status: ExtractStatus
     extract: UnitExtract | None
     facts: UnitFacts
@@ -307,10 +337,28 @@ class ExtractRecord(BaseModel):
     attempts: int = 1
     model: str
     data_class: str
+    # What the model found in the code that the parser didn't: parser gaps to fix, not model errors.
+    findings: list[str] = []
+    reviewed: int = 0  # claims the reviewer checked
+    rejected: list[str] = []  # the reviewer's reasons for claims it found unsupported
+    batch: str | None = None  # the batch the unit's answer came from, when it went by batch
+    round: int = 1
     created_at: datetime = Field(default_factory=utcnow)
 
 
 # --- Reduce and join (C4) ------------------------------------------------------------------------
+
+
+class Capability(BaseModel):
+    """A capability of one component: the map step's proposals from its units, merged by name."""
+
+    id: str  # "<repo>/<component>#<slug>"
+    name: str
+    description: str
+    component: str  # "<repo>/<component>"
+    uses: list[str] = []
+    evidence: list[Evidence] = []
+    source: Literal["model", "routes"] = "model"  # "routes": a placeholder from an offline run
 
 
 class ComponentSummary(BaseModel):
@@ -333,6 +381,14 @@ class ComponentSummary(BaseModel):
     config_values: list[ConfigValue] = []
     rewrites: list[Rewrite] = []
     provides_procedures: list[Procedure] = []
+    endpoints: list[ExtractEndpoint] = []  # with the model's purpose for each
+    rules: list[Claim] = []  # the model's decisions: business rules and design choices, with quotes
+    risks: list[Claim] = []
+    capabilities: list[Capability] = []
+    schedules: list[Schedule] = []
+    flags: list[str] = []  # feature-flag SDKs the code uses
+    telemetry: list[str] = []  # tracing and metrics SDKs the code uses
+    tested_routes: list[str] = []  # routes its test files call
     root: str = "."
     role: Literal["service", "frontend", "library", "test", "unknown"] = "unknown"
     artifacts: list[str] = []
@@ -408,6 +464,7 @@ class SystemGraph(BaseModel):
     components: list[ComponentSummary]
     edges: list[Edge]
     shared_tables: dict[str, list[str]] = {}  # table -> components that touch it
+    table_access: dict[str, dict[str, str]] = {}  # table -> component -> read, write, both or unknown
     unresolved_calls: list[Edge] = []
     externals: list[ExternalSystem] = []
     exposures: list[Exposure] = []
@@ -474,6 +531,15 @@ class JobCounts(BaseModel):
     model_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    parse_failures: dict[str, int] = {}  # language -> files its parser failed on
+    findings: int = 0  # things the model found that the parsers missed
+    reviewed: int = 0  # claims the reviewer checked
+    rejected: int = 0  # claims it found unsupported
+    audit_sampled: int = 0  # accepted units re-checked by the sampling audit
+    audit_claims: int = 0
+    audit_agreed: int = 0
+    batches: int = 0
+    problems: list[str] = []  # broken run invariants: a file in two units, a unit over budget
 
 
 class Job(BaseModel):

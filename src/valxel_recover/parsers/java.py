@@ -11,7 +11,7 @@ import re
 
 import tree_sitter as ts
 
-from ..models import Client, ConfigKey, EjbBean, Entity, GrpcService, Route, SoapService, Topic, UnitFacts
+from ..models import Client, ConfigKey, EjbBean, Entity, GrpcService, Route, Schedule, SoapService, Topic, UnitFacts
 from .base import evidence, looks_like_url, parse, text, unquote, walk
 from .endpoints import camel
 
@@ -118,6 +118,7 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
             continue
         manns = annotations(member)
         handler = f"{text(cls.child_by_field_name('name'))}.{text(member.child_by_field_name('name'))}"
+        auth = _auth(manns) or _auth(anns)
         for name, verb in SPRING_MAPPINGS.items():
             if name not in manns:
                 continue
@@ -139,6 +140,7 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
                                     path=route_path,
                                     framework="spring",
                                     handler=handler,
+                                    auth=auth,
                                     evidence=evidence(path, manns[name]),
                                 )
                             )
@@ -154,11 +156,35 @@ def _class_routes(path: str, cls: ts.Node, facts: UnitFacts) -> None:
                                 path=_join(base, sub),
                                 framework="jax-rs",
                                 handler=handler,
+                                auth=auth,
                                 evidence=evidence(path, manns[v]),
                             )
                         )
 
 
+_ROLE = re.compile(r"has(?:Any)?(?:Role|Authority)\(([^)]*)\)")
+
+
+def _auth(anns: dict[str, ts.Node]) -> str | None:
+    """Who may call a handler, from Spring Security and Jakarta annotations on it or its class."""
+    if "PermitAll" in anns:
+        return "anonymous"
+    if "DenyAll" in anns:
+        return "nobody"
+    for name in ("RolesAllowed", "Secured"):
+        if name in anns:
+            roles = [r.removeprefix("ROLE_") for r in annotation_args(anns[name]).get("value", [])]
+            return "roles: " + ", ".join(roles) if roles else "authenticated"
+    if "PreAuthorize" in anns:
+        expr = " ".join(annotation_args(anns["PreAuthorize"], normalize=False).get("value", []))
+        if "permitAll" in expr:
+            return "anonymous"
+        roles = [r.strip(" '\"").removeprefix("ROLE_") for m in _ROLE.finditer(expr) for r in m.group(1).split(",")]
+        return "roles: " + ", ".join(roles) if roles else f"expression: {expr[:80]}" if expr else "authenticated"
+    return None
+
+
+_EJB_TIMER_FIELDS = ("second", "minute", "hour", "dayOfWeek", "dayOfMonth", "month", "year")
 _JDBC_CALL = re.compile(r"\bcall\s+([A-Za-z_][\w$#.]*)", re.I)
 
 
@@ -334,6 +360,19 @@ def value_bindings(root: ts.Node) -> dict[str, str]:
 
 def _listeners(path: str, method: ts.Node, facts: UnitFacts) -> None:
     anns = annotations(method)
+    name = text(method.child_by_field_name("name"))
+    if "Scheduled" in anns:  # Spring
+        source = text(anns["Scheduled"])
+        cron = annotation_args(anns["Scheduled"], normalize=False).get("cron")
+        rate = re.search(r"\b(fixedRate|fixedDelay)(?:String)?\s*=\s*\"?([\w.${}:]+)", source)
+        trigger = f"cron {cron[0]}" if cron else f"every {rate.group(2)} ms" if rate else "scheduled"
+        facts.schedules.append(Schedule(name=name, trigger=trigger, evidence=evidence(path, anns["Scheduled"])))
+    for ejb in ("Schedule", "Schedules"):  # EJB timers: @Schedule(hour = "2", minute = "30")
+        if ejb in anns:
+            args = annotation_args(anns[ejb], normalize=False)
+            parts = [f"{k}={v[0]}" for k, v in args.items() if k in _EJB_TIMER_FIELDS and v]
+            trigger = "timer " + (" ".join(parts) or "default")
+            facts.schedules.append(Schedule(name=name, trigger=trigger, evidence=evidence(path, anns[ejb])))
     for name, system, key in (
         ("KafkaListener", "kafka", "topics"),
         ("JmsListener", "jms", "destination"),
@@ -441,6 +480,11 @@ def _invocation(path: str, call: ts.Node, facts: UnitFacts, bindings: dict[str, 
         _jndi(path, call, first_str, facts)
         return
     raw_first = unquote(text(first), normalize=False) if first is not None and first.type == "string_literal" else None
+    if name == "cronSchedule" and first_str:  # Quartz: CronScheduleBuilder.cronSchedule("0 0 2 * * ?")
+        facts.schedules.append(
+            Schedule(name="quartz trigger", trigger=f"cron {first_str}", evidence=evidence(path, call))
+        )
+        return
     if name == "prepareCall" and raw_first and (m := _JDBC_CALL.search(raw_first)):  # "{call pkg.proc(?)}"
         _procedure_call(path, call, m.group(1), facts)
         return

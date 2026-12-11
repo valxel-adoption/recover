@@ -18,7 +18,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import __version__, catalog, queries, readiness
+from . import __version__, catalog, levels, queries, readiness
 from .jobs import Runner, new_job
 from .models import ExtractStatus, Job, RepoScope, RuntimeFact
 from .store import Store
@@ -109,6 +109,18 @@ def create_app(store: Store, runner: Runner, *, api_key: str | None = None, repo
     @app.get("/v1/jobs/{job_id}/extracts", dependencies=[Depends(auth)])
     def extracts(job_id: str, status: ExtractStatus | None = None) -> list[dict[str, Any]]:
         return [r.model_dump(mode="json") for r in store.extracts_for(job_id) if status is None or r.status == status]
+
+    @app.get("/v1/jobs/{job_id}/manifest", dependencies=[Depends(auth)])
+    def manifest(job_id: str) -> dict[str, Any]:
+        return found(queries.job_manifest, store, job_id)
+
+    @app.get("/v1/estate/findings", dependencies=[Depends(auth)])
+    def estate_findings() -> dict[str, Any]:
+        return found(queries.findings, store)
+
+    @app.get("/v1/estate/levels", dependencies=[Depends(auth)])
+    def estate_levels(domain: str | None = None) -> dict[str, Any]:
+        return found(levels.level_report, store, domain)
 
     @app.get("/v1/estate/graph", dependencies=[Depends(auth)])
     def estate_graph() -> dict[str, Any]:

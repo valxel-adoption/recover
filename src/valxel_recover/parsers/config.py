@@ -26,7 +26,19 @@ import re
 import yaml
 from defusedxml import ElementTree as SafeET
 
-from ..models import Client, ConfigValue, EjbBean, Evidence, Exposure, Rewrite, Route, SoapService, Topic, UnitFacts
+from ..models import (
+    Client,
+    ConfigValue,
+    EjbBean,
+    Evidence,
+    Exposure,
+    Rewrite,
+    Route,
+    Schedule,
+    SoapService,
+    Topic,
+    UnitFacts,
+)
 from ..planner import is_test_path
 from .endpoints import LOOPBACK, ado_endpoint, camel, endpoint_from
 from .frontend import base_value, frontend_facts, is_frontend_config
@@ -111,6 +123,8 @@ def is_config_file(path: str) -> bool:
         return False  # .env.local, .env.development, ...
     if name.endswith((".xml", ".wsdl")) or _DOTNET_JSON.match(name) or _DOTNET_XML.match(name):
         return True
+    if _CRONTAB.match(name) or "/cron.d/" in f"/{lower}":
+        return True
     if _ENV_TEMPLATE.match(name):
         return True
     if name.endswith(".properties"):
@@ -133,6 +147,8 @@ def config_facts(path: str, raw: bytes) -> UnitFacts:
     try:
         if is_frontend_config(path):
             return frontend_facts(path, source)
+        if _CRONTAB.match(posixpath.basename(lower)) or "/cron.d/" in f"/{lower}":
+            return _crontab(path, source)
         if _DOTNET_JSON.match(posixpath.basename(lower)):
             return _appsettings(path, source)
         if _DOTNET_XML.match(posixpath.basename(lower)):
@@ -146,6 +162,30 @@ def config_facts(path: str, raw: bytes) -> UnitFacts:
     except Exception:  # a malformed file yields no facts, never a failed job
         return UnitFacts()
     return UnitFacts()
+
+
+# --- crontab ---------------------------------------------------------------------------------------
+
+_CRONTAB = re.compile(r"^(crontab|[\w.-]+\.cron|[\w.-]+\.crontab)$", re.I)
+_CRON_LINE = re.compile(r"^\s*((?:@\w+)|(?:\S+\s+){4}\S+)\s+(.+)$")
+
+
+def _crontab(path: str, source: str) -> UnitFacts:
+    """Each crontab line: its schedule, and the command as the job's name. (A /etc/cron.d line has a
+    user field before the command; it is kept as part of the name.)"""
+    facts = UnitFacts()
+    for i, line in enumerate(source.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#") or re.match(r"^\s*\w+=", line):
+            continue
+        if m := _CRON_LINE.match(line):
+            facts.schedules.append(
+                Schedule(
+                    name=m.group(2).strip()[:120],
+                    trigger=f"cron {m.group(1)}",
+                    evidence=Evidence(path=path, line=i, quote=line.strip()[:160]),
+                )
+            )
+    return facts
 
 
 # --- .NET: appsettings.json, web.config and app.config -----------------------------------------------
@@ -406,6 +446,10 @@ def _k8s(path: str, source: str, doc: dict, facts: UnitFacts) -> None:
     elif kind == "ConfigMap":
         facts.extend(_flat(path, source, {str(k): v for k, v in (doc.get("data") or {}).items()}))
     elif kind in ("Deployment", "StatefulSet", "DaemonSet", "DeploymentConfig", "Job", "CronJob"):
+        if kind == "CronJob" and spec.get("schedule"):
+            facts.schedules.append(
+                Schedule(name=name, trigger=f"cron {spec['schedule']}", evidence=_ev(path, source, "schedule:"))
+            )
         env = {}
         for c in _containers(spec):
             for e in c.get("env") or []:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 _TABLE_REF = re.compile(
-    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?)\s+([`\"\[]?[A-Za-z_][\w.]*[`\"\]]?)",
+    r"\b(FROM|JOIN|INTO|UPDATE|TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?)\s+([`\"\[]?[A-Za-z_][\w.]*[`\"\]]?)",
     re.IGNORECASE,
 )
 _CREATE = re.compile(
@@ -24,12 +24,23 @@ def tables_in(sql: str) -> list[str]:
     """Tables a query reads or writes, in order of first mention. Empty when the text isn't SQL."""
     if not _SQL_HINT.search(sql):
         return []
-    seen: list[str] = []
+    return [t for t, _ in table_access(sql)]
+
+
+def table_access(sql: str) -> list[tuple[str, str]]:
+    """(table, "read" or "write") for each table a query names, in order of first mention. A table
+    both read and written appears twice. Empty when the text isn't SQL."""
+    if not _SQL_HINT.search(sql):
+        return []
+    seen: list[tuple[str, str]] = []
     for m in _TABLE_REF.finditer(sql):
-        name = _clean(m.group(1))
-        if name and name not in _NOT_TABLES and name not in seen:
-            seen.append(name)
-    return seen
+        name = _clean(m.group(2))
+        access = "read" if m.group(1).upper() in ("FROM", "JOIN") else "write"
+        if name and name not in _NOT_TABLES and (name, access) not in seen:
+            seen.append((name, access))
+    if re.match(r"\s*DELETE\b", sql, re.I):  # DELETE FROM t writes t
+        seen = [(t, "write") if i == 0 else (t, a) for i, (t, a) in enumerate(seen)]
+    return list(dict.fromkeys(seen))
 
 
 def created_tables(sql: str) -> list[tuple[str, int]]:

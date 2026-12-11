@@ -10,6 +10,6 @@ __version__ = "0.1.0"
 
 # Bumped whenever the extract schema, the prompt or a parser pack changes meaning, so cached
 # extracts made under an older version are redone rather than trusted.
-SCHEMA_VERSION = "1"
-PROMPT_VERSION = "1"
-PARSER_VERSION = "2"
+SCHEMA_VERSION = "2"  # 2: capabilities in the extract
+PROMPT_VERSION = "2"  # 2: capabilities, and lessons from owners' corrections
+PARSER_VERSION = "3"  # 3: C#, PL/SQL and T-SQL; table access, auth, schedules

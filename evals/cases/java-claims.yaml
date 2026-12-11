@@ -1,0 +1,58 @@
+id: java-claims
+status: proposed  # an agent drafted these labels; a person sets confirmed after checking them
+files:
+  src/main/java/com/acme/claims/ClaimController.java: |
+    package com.acme.claims;
+
+    import org.springframework.web.bind.annotation.*;
+    import org.springframework.web.client.RestTemplate;
+    import org.springframework.kafka.core.KafkaTemplate;
+
+    @RestController
+    @RequestMapping("/claims")
+    public class ClaimController {
+        private static final long AUTO_APPROVE_LIMIT = 5_000;
+        private final ClaimRepository claims;
+        private final RestTemplate rest;
+        private final KafkaTemplate<String, String> kafka;
+
+        ClaimController(ClaimRepository claims, RestTemplate rest, KafkaTemplate<String, String> kafka) {
+            this.claims = claims;
+            this.rest = rest;
+            this.kafka = kafka;
+        }
+
+        @PostMapping("/{id}/adjudicate")
+        public Claim adjudicate(@PathVariable long id) {
+            Claim claim = claims.findById(id).orElseThrow();
+            if (claims.existsByPolicyAndIncidentDate(claim.getPolicy(), claim.getIncidentDate())) {
+                claim.setStatus("DUPLICATE");
+                return claims.save(claim);
+            }
+            Integer score = rest.getForObject("http://fraud-service/score/" + id, Integer.class);
+            if (score != null && score > 80) {
+                claim.setStatus("REFERRED");
+            } else if (claim.getAmount() <= AUTO_APPROVE_LIMIT) {
+                claim.setStatus("APPROVED");
+            } else {
+                claim.setStatus("MANUAL_REVIEW");
+            }
+            kafka.send("claim-decided", String.valueOf(id));
+            return claims.save(claim);
+        }
+
+        @GetMapping("/{id}")
+        public Claim get(@PathVariable long id) {
+            return claims.findById(id).orElseThrow();
+        }
+    }
+expect:
+  endpoints: ["POST /claims/{id}/adjudicate", "GET /claims/{id}"]
+  outbound_calls: ["http http://fraud-service/score/{param}", "topic claim-decided"]
+  decisions:
+    - {file: src/main/java/com/acme/claims/ClaimController.java, quote: "existsByPolicyAndIncidentDate"}
+    - {file: src/main/java/com/acme/claims/ClaimController.java, quote: "score > 80"}
+    - {file: src/main/java/com/acme/claims/ClaimController.java, quote: "claim.getAmount() <= AUTO_APPROVE_LIMIT"}
+  risks:
+    - {file: src/main/java/com/acme/claims/ClaimController.java, quote: "Claim claim = claims.findById(id).orElseThrow();"}
+  capabilities: ["Adjudicate a claim", "Look up a claim"]

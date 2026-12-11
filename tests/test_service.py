@@ -149,6 +149,11 @@ def test_mcp_tools_are_read_only_and_answer(recovered):
         "external_systems",
         "readiness_check",
         "repo_status",
+        "list_capabilities",
+        "level_report",
+        "plan",
+        "next_packages",
+        "package",
     }
     assert all(t.annotations and t.annotations.read_only_hint for t in tools.values())
     result = asyncio.run(server.call_tool("consumers_of", {"target": "orders.created"}))

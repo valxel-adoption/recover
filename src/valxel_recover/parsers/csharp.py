@@ -9,9 +9,9 @@ import re
 
 import tree_sitter as ts
 
-from ..models import Client, ConfigKey, Entity, GrpcService, Route, SoapService, Topic, UnitFacts
+from ..models import Client, ConfigKey, Entity, GrpcService, Route, Schedule, SoapService, Topic, UnitFacts
 from .base import HTTP_METHODS, evidence, looks_like_url, parse, text, unquote, walk
-from .sql import tables_in
+from .sql import table_access
 
 _STRINGS = ("string_literal", "verbatim_string_literal", "raw_string_literal", "interpolated_string_expression")
 _HTTP_ATTRS = {f"Http{m.capitalize()}": m.upper() for m in HTTP_METHODS}
@@ -156,10 +156,27 @@ def _bases(cls: ts.Node) -> list[str]:
     return [text(b) for b in bl.named_children] if bl is not None else []
 
 
+def _auth(attrs: list[tuple[str, ts.Node]]) -> str | None:
+    """Who may call an action, from [AllowAnonymous] and [Authorize(Roles = ..., Policy = ...)]."""
+    names = [n for n, _ in attrs]
+    if "AllowAnonymous" in names:
+        return "anonymous"
+    for n, a in attrs:
+        if n == "Authorize":
+            pos, named = _args(a)
+            roles = _str(named.get("Roles"))
+            policy = _str(named.get("Policy")) or (_str(pos[0]) if pos else None)
+            if roles:
+                return "roles: " + ", ".join(r.strip() for r in roles.split(","))
+            return f"policy: {policy}" if policy else "authenticated"
+    return None
+
+
 def _controller(path: str, cls: ts.Node, facts: UnitFacts) -> None:
     name = text(cls.child_by_field_name("name"))
     controller = name.removesuffix("Controller").lower()
     attrs = _attributes(cls)
+    class_auth = _auth(attrs)
     prefixes = [_str(_args(a)[0][0]) for n, a in attrs if n in ("Route", "RoutePrefix") and _args(a)[0]]
     prefixes = [p for p in prefixes if p is not None] or [""]
     body = cls.child_by_field_name("body")
@@ -169,6 +186,7 @@ def _controller(path: str, cls: ts.Node, facts: UnitFacts) -> None:
         if m.type != "method_declaration":
             continue
         action = text(m.child_by_field_name("name"))
+        auth = _auth(_attributes(m)) or class_auth
         verbs: list[tuple[str, str]] = []
         route_attr: list[str] = []
         for n, a in _attributes(m):
@@ -187,7 +205,14 @@ def _controller(path: str, cls: ts.Node, facts: UnitFacts) -> None:
                     route = _join(_join(prefix, extra), sub) if extra else _join(prefix, sub)
                     route = route.replace("[controller]", controller).replace("[action]", action).lower()
                     facts.routes.append(
-                        Route(method=method, path=route, framework="aspnet", handler=action, evidence=evidence(path, m))
+                        Route(
+                            method=method,
+                            path=route,
+                            framework="aspnet",
+                            handler=action,
+                            auth=auth,
+                            evidence=evidence(path, m),
+                        )
                     )
 
 
@@ -226,6 +251,8 @@ def _class(path: str, cls: ts.Node, facts: UnitFacts) -> None:
             facts.grpc_services.append(GrpcService(service=m.group(1), methods=methods, evidence=evidence(path, cls)))
         if c := re.search(r"\bClientBase<\s*I([A-Z]\w*)\s*>", b):  # a WCF proxy (gRPC clients use a class)
             facts.clients.append(Client(kind="soap", target=c.group(1), evidence=evidence(path, cls)))
+    if any(b.rsplit(".", 1)[-1] in ("BackgroundService", "IHostedService") for b in bases):
+        facts.schedules.append(Schedule(name=name, trigger="background service", evidence=evidence(path, cls)))
     if "Table" in attrs and (pos := _args(attrs["Table"])[0]) and (table := _str(pos[0])):
         facts.entities.append(Entity(name=name, table=table.lower(), evidence=evidence(path, attrs["Table"])))
 
@@ -246,8 +273,8 @@ def _sql(path: str, node: ts.Node, sql: str, stored: bool, facts: UnitFacts) -> 
         return
     if m := _EXEC.match(sql):
         facts.clients.append(Client(kind="procedure", target=m.group(1), evidence=ev))
-    for table in tables_in(sql):
-        facts.entities.append(Entity(name=table, table=table.rsplit(".", 1)[-1], evidence=ev))
+    for table, access in table_access(sql):
+        facts.entities.append(Entity(name=table, table=table.rsplit(".", 1)[-1], access=access, evidence=ev))
 
 
 def _enclosing_method(node: ts.Node) -> ts.Node:
@@ -274,9 +301,11 @@ def _invocation(path: str, call: ts.Node, groups: dict[str, str], facts: UnitFac
         verbs = [_MAP_VERBS[method]]
         if method == "MapMethods" and len(pos) > 1:
             verbs = re.findall(r'"(\w+)"', text(pos[1])) or ["ANY"]
+        auth = _chained_auth(call)
         for v in verbs:
             facts.routes.append(
                 Route(
+                    auth=auth,
                     method=v.upper(),
                     path=_join(groups.get(owner, ""), first, absolute=False).lower(),
                     framework="aspnet",
@@ -325,9 +354,33 @@ def _invocation(path: str, call: ts.Node, groups: dict[str, str], facts: UnitFac
         direction = "produce" if method == "CreateSender" else "consume"
         facts.topics.append(Topic(name=first, direction=direction, system="azure-servicebus", evidence=ev))
         return
+    if method == "AddOrUpdate" and obj.rsplit(".", 1)[-1] == "RecurringJob" and pos:  # Hangfire
+        name = first or text(pos[0])[:80]
+        cron = _str(pos[-1]) or text(pos[-1])
+        facts.schedules.append(Schedule(name=name, trigger=f"cron {cron}", evidence=ev))
+        return
+    if method == "WithCronSchedule" and first:  # Quartz.NET
+        facts.schedules.append(Schedule(name="quartz trigger", trigger=f"cron {first}", evidence=ev))
+        return
     if method in ("GetValue", "GetSection", "GetConnectionString") and first and re.search(r"config", obj, re.I):
         key = f"ConnectionStrings:{first}" if method == "GetConnectionString" else first
         facts.config_keys.append(ConfigKey(key=key, evidence=ev))
+
+
+def _chained_auth(call: ts.Node) -> str | None:
+    """app.MapGet(...).RequireAuthorization("admin") or .AllowAnonymous()."""
+    n = call.parent
+    while n is not None and n.type in ("member_access_expression", "invocation_expression"):
+        if n.type == "invocation_expression":
+            _, method = _callee(n)
+            if method == "AllowAnonymous":
+                return "anonymous"
+            if method == "RequireAuthorization":
+                pos, _ = _args(n)
+                policy = _str(pos[0]) if pos else None
+                return f"policy: {policy}" if policy else "authenticated"
+        n = n.parent
+    return None
 
 
 def _creation(path: str, node: ts.Node, facts: UnitFacts) -> None:
