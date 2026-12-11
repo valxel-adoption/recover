@@ -35,7 +35,9 @@ def graph_of(source: str, commit: str) -> dict:
     repo = g.components[0].repo if g.components else ""
 
     def short(x: str | None) -> str:
-        return (x or "?").removeprefix(f"{repo}/")
+        """Names relative to the repo, so a local clone and a URL clone compare equal."""
+        x = (x or "?").removeprefix(f"{repo}/")
+        return "(repo)" if x in (repo, repo.rsplit("/", 1)[-1]) else x.replace(f"{repo}/", "(repo)/")
 
     return {
         "components": sorted(f"{short(f'{c.repo}/{c.component}')} ({c.role})" for c in g.components),

@@ -110,18 +110,29 @@ def top_authors(repo: Path, commit: str, limit: int = 3) -> list[str]:
     return names[:limit]
 
 
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
 def clone(url: str, dest: Path, rev: str | None = None) -> Path:
     """A shallow, blob-filtered clone of an https repo. Only https URLs are accepted."""
     if not _HTTPS_REPO.match(url):
         raise GitError("only https repository URLs are accepted")
-    args = ["git", "clone", "--quiet", "--filter=blob:none", "--depth", "1"]
-    if rev:
-        if not _REV.match(rev) or rev.startswith("-"):
-            raise GitError(f"not a revision: {rev!r}")
-        args += ["--branch", rev]
-    proc = subprocess.run([*args, "--", url, str(dest)], capture_output=True, check=False)
-    if proc.returncode != 0:
-        raise GitError(f"clone failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    if rev and (not _REV.match(rev) or rev.startswith("-")):
+        raise GitError(f"not a revision: {rev!r}")
+    if rev and _SHA.match(rev):
+        # A commit isn't a branch or tag: fetch just that commit (GitHub and most hosts allow it).
+        steps = [
+            ["git", "init", "--quiet", str(dest)],
+            ["git", "-C", str(dest), "fetch", "--quiet", "--filter=blob:none", "--depth", "1", "--", url, rev],
+            ["git", "-C", str(dest), "checkout", "--quiet", "FETCH_HEAD"],
+        ]
+    else:
+        args = ["git", "clone", "--quiet", "--filter=blob:none", "--depth", "1"]
+        steps = [[*args, *(["--branch", rev] if rev else []), "--", url, str(dest)]]
+    for args in steps:
+        proc = subprocess.run(args, capture_output=True, check=False)
+        if proc.returncode != 0:
+            raise GitError(f"clone failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
     return dest
 
 

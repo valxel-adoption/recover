@@ -1,5 +1,6 @@
 {
  "components": [
+  "(repo) (unknown)",
   "adservice (service)",
   "cartservice (service)",
   "checkoutservice (service)",
@@ -8,7 +9,6 @@
   "frontend (service)",
   "helm-chart (service)",
   "loadgenerator (service)",
-  "microservices-demo (unknown)",
   "paymentservice (service)",
   "productcatalogservice (service)",
   "recommendationservice (service)",

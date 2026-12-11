@@ -1,5 +1,6 @@
 {
  "components": [
+  "(repo) (service)",
   "grafana (service)",
   "petclinic (service)",
   "prometheus (service)",
@@ -9,7 +10,6 @@
   "spring-petclinic-customers-service (service)",
   "spring-petclinic-discovery-server (service)",
   "spring-petclinic-genai-service (service)",
-  "spring-petclinic-microservices (service)",
   "spring-petclinic-vets-service (service)",
   "spring-petclinic-visits-service (service)"
  ],

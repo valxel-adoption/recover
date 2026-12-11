@@ -1,5 +1,6 @@
 {
  "components": [
+  "(repo) (unknown)",
   "Application.UnitTests (service)",
   "Basket.API (service)",
   "Basket.FunctionalTests (service)",
@@ -25,7 +26,6 @@
   "WebhookClient (service)",
   "Webhooks.API (service)",
   "Webhooks.FunctionalTests (service)",
-  "eShop (unknown)",
   "eShop.AppHost (service)",
   "eShop.AppHost.UnitTests (service)",
   "eShop.ServiceDefaults (library)"
