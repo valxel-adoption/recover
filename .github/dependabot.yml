@@ -6,6 +6,11 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    # Only the platform-managed security.yml uses these; it's updated from agentic-sdlc's
+    # standard_files (bump AGENTIC_SDLC_REF in adoption-governance), not here.
+    ignore:
+      - dependency-name: SonarSource/sonarqube-scan-action
+      - dependency-name: github/codeql-action/upload-sarif
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly }
