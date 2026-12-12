@@ -131,3 +131,25 @@ def test_the_plan_endpoint_drafts_a_domains_packages(estate, tmp_path):
         c.get("/v1/estate/plan", params={"domain": domain, "program": "Bad Id"}, headers=_h("wrkspc-acme")).status_code
         == 422
     )
+
+
+def test_a_job_left_mid_run_is_failed_when_recover_starts_again(tmp_path):
+    from valxel_recover.jobs import fail_interrupted
+    from valxel_recover.models import JobStage
+    from valxel_recover.store import FileStore
+
+    store = FileStore(tmp_path / "wrkspc-a")
+    running, done = (
+        new_job([RepoScope(repo="https://github.com/acme/a.git")]),
+        new_job([RepoScope(repo="https://github.com/acme/b.git")]),
+    )
+    running.stage, done.stage = JobStage.MAP, JobStage.DONE
+    store.save_job(running)
+    store.save_job(done)
+    ws = Workspaces(tmp_path, lambda s: Runner(s, StubClient()))
+    ws.get("wrkspc-a")  # opening the workspace's store after a restart
+    again = FileStore(tmp_path / "wrkspc-a")
+    assert again.get_job(running.job_id).stage == JobStage.FAILED
+    assert "interrupted" in again.get_job(running.job_id).error
+    assert again.get_job(done.job_id).stage == JobStage.DONE
+    assert fail_interrupted(again) == 0

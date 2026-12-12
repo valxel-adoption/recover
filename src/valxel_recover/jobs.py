@@ -79,6 +79,19 @@ def new_job(scope: list[RepoScope], data_class: str = "general") -> Job:
     return Job(job_id=uuid.uuid4().hex[:12], scope=scope, data_class=data_class)
 
 
+def fail_interrupted(store) -> int:
+    """Jobs a previous process left mid-run: nothing will finish them, so say so. Call when a store is
+    opened, before this process starts any job. Their finished extracts stay cached, so the next
+    job over the same repos only pays for what's left."""
+    n = 0
+    for job in store.list_jobs():
+        if job.stage not in (JobStage.DONE, JobStage.FAILED):
+            job.stage, job.error, job.updated_at = JobStage.FAILED, "interrupted: Recover restarted mid-job", utcnow()
+            store.save_job(job)
+            n += 1
+    return n
+
+
 def repo_name(scope: RepoScope) -> str:
     """The repo's name in the estate. For a clone URL it keeps the owner ("acme-payments/api"), since
     an estate with one organization per domain has many repos called api; for a local path it is the
@@ -289,6 +302,8 @@ class Runner:
                     job.counts.output_tokens += w.tokens_out
                     job.counts.batches += len(w.batches)
                     job.counts.mapped += 1
+                    job.updated_at = utcnow()  # a heartbeat: the tool treats a job that stops changing as stalled
+                    self.store.save_job(job)
                     if w.audited:
                         job.counts.audit_sampled += 1
                         job.counts.audit_claims += w.audited

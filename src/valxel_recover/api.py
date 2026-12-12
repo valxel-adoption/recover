@@ -64,9 +64,11 @@ class Workspaces:
             raise ValueError(f"not a workspace id: {workspace!r}")
         with self._lock:
             if workspace not in self._open:
+                from .jobs import fail_interrupted
                 from .store import FileStore
 
                 store = FileStore(self.root / workspace)
+                fail_interrupted(store)
                 self._open[workspace] = Estate(store, self.make_runner(store))
             return self._open[workspace]
 
@@ -130,6 +132,10 @@ def create_app(
     pool = ThreadPoolExecutor(max_workers=int(os.environ.get("VALXEL_RECOVER_JOB_WORKERS", "2")))
     app = FastAPI(title="Valxel Recover", version=__version__)
     app.state.store, app.state.runner, app.state.workspaces = store, runner, workspaces
+    if store is not None:
+        from .jobs import fail_interrupted
+
+        fail_interrupted(store)
 
     def auth(authorization: str = Header(default="")) -> None:
         if not key:
